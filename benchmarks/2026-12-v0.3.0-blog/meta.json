@@ -1,0 +1,262 @@
+{
+ "intro": {
+  "date": "2026-12-04",
+  "version": "20261204",
+  "eyebrow": "Measured December 4, 2026 · Ryzen 9 9950X3D",
+  "description": "Sync speed, serving latency and throughput, wallet sessions, wallets at once and resource use of ztreamer v0.3.0, lightwalletd v0.6.3, zingod v1.2.0 (direct and snapshot) and zinder v0.33.1 on the same Zakura 1.9.0 archive state and machine.",
+  "sub": [
+   ["<strong>ztreamer v0.3.0</strong> (embedded Zakura 1.9.0)", ""],
+   [", <strong>lightwalletd v0.6.3</strong>", "lw"],
+   [", <strong>zingod v1.2.0</strong> (from Zakura, and from its snapshot)", "zg"],
+   [", <strong>zinder v0.33.1</strong> (<code>light-wallet</code> preset)", "zn"]
+  ]
+ },
+ "binaries": {
+  "ztreamerd": {
+   "version": "ztreamerd 0.3.0",
+   "tag": "v0.3.0",
+   "commit": "16d6b8b1a71597b0a00066bf6650ea3de2630d90",
+   "build": "cargo build --locked --profile maxperf -p ztreamerd (embeds Zakura 1.9.0)",
+   "sha256": "71256a97f43db233d46383a5184cbd483a065b669e09a15c0ae5610cc5708966"
+  },
+  "zakurad": {
+   "version": "zakurad 1.9.0+g78aecf4bb194",
+   "tag": "v1.9.0",
+   "commit": "78aecf4bb194",
+   "build": "release binary with default,default_release_binaries,indexer_rpc,prometheus,release_max_level_info,x86_64_asm",
+   "sha256": "5d6b02586cdf2394bd53dd2770366073c965147f26ae81dfae4b75175e3464f6"
+  },
+  "lightwalletd": {
+   "version": "v0.6.3",
+   "tag": "v0.6.3",
+   "commit": "becbf995922d54a778ca360bfc3c743677679ab1",
+   "build": "make build (go1.27.1-X:nodwarf5 linux/amd64)",
+   "sha256": "76ca03c94d13052c6b62f1943507531aa39bce4a11725a3404e79e52e8a03d37"
+  },
+  "zingod": {
+   "version": "zingod 1.2.0",
+   "tag": "v1.2.0",
+   "commit": "d79f4a31e1f701d25fcef156eb316d02f14a09c2",
+   "build": "cargo build --release --locked --bin zingod",
+   "sha256": "a539f05e6a2b110ca2625effc3058f48391df710f00314b517583267677269eb"
+  },
+  "zinder": {
+   "version": "zinder 0.33.1",
+   "tag": "v0.33.1",
+   "commit": "v0.33.1 official release archive",
+   "build": "official zinder-0.33.1-x86_64-v3-unknown-linux-gnu.tar.gz",
+   "sha256": "992d2e8abcb6b23acc720f36232ea77bf5f7fc5cb3e34f9da782d502f3912c15"
+  },
+  "serving-suite": {
+   "version": "ztreamer v0.3.0 serving-suite",
+   "commit": "16d6b8b1a71597b0a00066bf6650ea3de2630d90",
+   "build": "cargo build --locked --release -p ztreamer-service --example serving-suite",
+   "sha256": "04d32e98d5615f39a28e2756adecc092ff9cda433fd106725faf7b30a8fc27bb"
+  },
+  "trees_through": {
+   "version": "ztreamer-index trees_through helper",
+   "build": "cargo build --release -p ztreamer-index --example trees_through",
+   "sha256": "1020f67f2abc03b668599493b6ac702ec47587af7592badf0ec59228ff99b30b"
+  },
+  "zcash-walletsync-bench": {
+   "commit": "c2970fe074515bcd1f6107bd74119caf3fb0805e"
+  },
+  "cbb": {
+   "commit": "6dffa2e9adbd746e133be413a71e72ceebfff2c4"
+  }
+ },
+ "hw": {
+  "cpu": "AMD Ryzen 9 9950X3D · 16 cores / 32 threads · 128 MiB L3",
+  "memory": "60.4 GiB RAM · 32.1 GiB swap",
+  "disk": "WD_BLACK SN850X 2 TB NVMe · ext4 · index, cache and Zakura state on the same disk",
+  "os": "Manjaro Linux · Linux 6.12.112-1-MANJARO · x86_64"
+ },
+ "chain": "Frozen Zakura 1.9.0 Mainnet archive state in format 32 at height 3,632,437 (debug_force_finished_sync = true, offline P2P so every server indexes and serves the exact same chain tip)",
+ "wallet_tools": "<a href=\"https://github.com/zcashlabs/zcash-walletsync-bench\">zcash-walletsync-bench</a> commit <code>c2970fe074</code> (standard <code>suite</code>, default profiles and repetitions, soak off) · cbb commit <code>6dffa2e9ad</code> (50, 100, 150 and 200 wallets, cold and warm pass)",
+ "summary": [
+  ["From an empty index on the same Zakura 1.9.0 archive (height 3,632,437), ztreamer v0.3.0 serves the whole chain after 2.9 minutes (176.4 s) with embedded Zakura, and its note commitment trees reach the tip at 5.0 minutes (298.3 s). ", ""],
+  ["lightwalletd v0.6.3 needs 1.40 hours (5,036.7 s) from the same node. ", "lw"],
+  ["zingod v1.2.0 needs 10.7 minutes (639.7 s) directly, or 66.5 minutes (3,990.0 s) from its 44.9 GB snapshot at 11.4 MB/s on this network. ", "zg"],
+  ["zinder v0.33.1 (<code>light-wallet</code> preset) needs 18.8 minutes (1,125.7 s), including every-block tree-state densification during construction. ", "zn"],
+  ["Once synced, single-wallet compact-block download (3,212,238 blocks from Sapling to 3,631,437) takes 22.1 s on ztreamer", ""],
+  [", 63.0 s on lightwalletd", "lw"],
+  [", 22.2 s on zingod direct", "zg"],
+  [", and 22.5 s on zinder", "zn"],
+  [". ", ""],
+  ["ztreamer v0.3.0 has the lowest sequential block-range latency (4.37 ms for 10,000 blocks, 41 µs for 10 blocks), the lowest tail latency under high concurrency (3.09 s p99 at 64 clients, 4.93 s at 256 clients), the highest GetSubtreeRoots throughput (147,942 req/s at 64 workers, 23 µs sequential p50 — a 17× orchard speedup over v0.2.0), the highest cbb throughput (6,966 req/s at 200 wallets, zero errors), and the smallest disk footprint (17.74 GiB). ", ""],
+  ["zinder v0.33.1 reaches the highest concurrent 10,000-block throughput (1.31 M blocks/s at 64 clients, 1.24 M at 256 clients), uses the least memory among the full-index servers (2.12 GiB sync peak RSS with Zakura, 0.55 GiB under 64-client load), and serves 200 wallets in cbb with zero errors and the lowest p99 (44.4 ms). ", "zn"],
+  ["zingod v1.2.0 delivers the highest GetTreeState throughput under load (112,843–114,782 req/s at 64 workers) and the fastest wallet sessions in zcash-walletsync-bench (0.084 s transparent, 0.24 s 10k librustzcash, 1.30 s 50k vizor), while taking the most disk (66.64 GiB) and refusing connections above its default 128-per-IP limit on loopback. ", "zg"],
+  ["lightwalletd v0.6.3 restarts in 0.1 s with a small heap (0.50 GiB under load), but forwards GetTreeState to Zakura (211.5 ms p50, 36 req/s) and drops requests under high concurrency.", "lw"]
+ ],
+ "findings": [
+  [
+   ["<strong>Sync from empty index</strong>: ztreamer direct served at 176.4 s (20,591 blocks/s) with trees ready at 298.3 s. ", ""],
+   ["lightwalletd took 5,036.7 s (1.40 h). ", "lw"],
+   ["zingod direct took 639.7 s (10.7 min); zingod snapshot took 3,990.0 s (1.11 h: 44.9 GB downloaded and unpacked in 1h06m at ~11.4 MB/s, then the 87,775-block tail from 3,544,662 in 5 s). ", "zg"],
+   ["zinder took 1,125.7 s (18.8 min), including every-block tree-state densification.", "zn"]
+  ],
+  [
+   ["<strong>Sync resource cost (server + node)</strong>: ztreamer direct used 3,102 CPU s and 9.12 GiB peak RSS (embedded Zakura); ", ""],
+   ["lightwalletd and Zakura used 10,507 CPU s (2,330 for lightwalletd) and 0.93 GiB peak RSS; ", "lw"],
+   ["zingod direct and Zakura used 5,388 CPU s (4,472 for zingod) and 12.25 GiB peak RSS (zingod snapshot used 176 CPU s and 2.04 GiB peak RSS); ", "zg"],
+   ["zinder (supervisor + ingest + compat) and Zakura used 13,143 CPU s (12,145 for zinder) and 2.12 GiB peak RSS (0.96 GiB for zinder).", "zn"]
+  ],
+  [
+   ["<strong>GetSubtreeRoots (v0.3.0 highlight)</strong>: with the incremental subtree-roots cache in v0.3.0, sequential p50 dropped from 77 µs (Sapling) / 400 µs (Orchard) in v0.2.0 to <strong>23 µs</strong> for both pools, and 64-worker ghz throughput jumped 4.2× from 35,316 to <strong>147,942 req/s</strong>", ""],
+   [" (vs 9,934 req/s on lightwalletd", "lw"],
+   [", 140,973 req/s on zingod direct", "zg"],
+   [", 110,676 req/s on zinder", "zn"],
+   [")", "any"],
+   [".", ""]
+  ],
+  [
+   ["<strong>Wallet download</strong> (3,212,238 compact blocks, Sapling to 3,631,437): 22.12 s on ztreamer direct", ""],
+   [", 62.97 s on lightwalletd", "lw"],
+   [", 22.17 s on zingod direct (22.33 s snapshot)", "zg"],
+   [", 22.52 s on zinder", "zn"],
+   [".", ""]
+  ],
+  [
+   ["<strong>Ranges</strong>: median 10,000-block GetBlockRange takes 4.37 ms on ztreamer direct", ""],
+   [", 102.48 ms on lightwalletd", "lw"],
+   [", 7.78 ms on zingod direct", "zg"],
+   [", 4.45 ms on zinder", "zn"],
+   [". Median 10-block range takes 41 µs on ztreamer direct", ""],
+   [", 251 µs on lightwalletd", "lw"],
+   [", 193 µs on zingod direct", "zg"],
+   [", 95 µs on zinder", "zn"],
+   [".", ""]
+  ],
+  [
+   ["<strong>GetTreeState</strong>: sequential p50 takes 54 µs on ztreamer direct", ""],
+   [", 211.5 ms on lightwalletd (forwarded to Zakura)", "lw"],
+   [", 161 µs on zingod direct (48 µs snapshot)", "zg"],
+   [", 186 µs on zinder", "zn"],
+   [". At 64 ghz workers: 104,195 req/s on ztreamer", ""],
+   [", 36 req/s on lightwalletd", "lw"],
+   [", 112,843 req/s on zingod direct (114,782 snapshot)", "zg"],
+   [", 20,389 req/s on zinder", "zn"],
+   [".", ""]
+  ],
+  [
+   ["<strong>Concurrent GetBlockRange (10,000 blocks/request)</strong>: at 64 clients, ztreamer direct serves 0.97 M blocks/s (3.09 s p99) and scales to 1.00 M blocks/s at 256 clients (4.93 s p99, 0 errors)", ""],
+   ["; lightwalletd serves 0.24 M at 64 clients (20.16 s p99) and 0.25 M at 256 clients (35.30 s p99)", "lw"],
+   ["; zingod direct serves 0.97 M at 64 clients (10.51 s p99) and refuses connections at 128 and 256 clients (default <code>max_connections_per_ip = 128</code>)", "zg"],
+   ["; zinder serves <strong>1.31 M blocks/s</strong> at 64 clients (6.71 s p99) and <strong>1.24 M blocks/s</strong> at 256 clients (12.38 s p99, 0 errors)", "zn"],
+   [".", ""]
+  ],
+  [
+   ["<strong>Wallet sessions</strong> (zcash-walletsync-bench, median): first sync of 10,000 blocks (vizor) took 0.296 s on ztreamer", ""],
+   [", 0.713 s on lightwalletd", "lw"],
+   [", 0.291 s on zingod", "zg"],
+   [", 0.303 s on zinder", "zn"],
+   [". First sync of 50,000 blocks (vizor): 1.373 s on ztreamer", ""],
+   [", 1.871 s on lightwalletd", "lw"],
+   [", 1.302 s on zingod", "zg"],
+   [", 1.329 s on zinder", "zn"],
+   [". Transparent session: 0.316 s on ztreamer", ""],
+   [", 1.526 s on lightwalletd", "lw"],
+   [", 0.084 s on zingod", "zg"],
+   [", 0.164 s on zinder", "zn"],
+   [".", ""]
+  ],
+  [
+   ["<strong>Wallets at once</strong> (cbb, warm pass, 200 wallets, with GetTreeState): ztreamer <strong>6,966 req/s</strong> (76.5 ms p99, 0 errors)", ""],
+   ["; lightwalletd 195 req/s (1,252/12,000 errors)", "lw"],
+   ["; zingod 4,174 req/s (4,320/12,000 refused)", "zg"],
+   ["; zinder 6,535 req/s (<strong>44.4 ms p99</strong>, 0 errors)", "zn"],
+   [". BlockRange only at 200 wallets: 6,556 req/s on ztreamer (0 errors)", ""],
+   [", 1,147 req/s on lightwalletd (145 errors)", "lw"],
+   [", 3,417 req/s on zingod (3,600 refused)", "zg"],
+   [", 5,496 req/s on zinder (0 errors)", "zn"],
+   [".", ""]
+  ],
+  [
+   ["<strong>Disk, memory under load, and restart</strong>: index sizes are <strong>17.74 GiB</strong> for ztreamer", ""],
+   [", 29.07 GiB for lightwalletd", "lw"],
+   [", 66.64 GiB for zingod direct (66.98 GiB snapshot)", "zg"],
+   [", 30.05 GiB for zinder", "zn"],
+   [". Peak RSS under 64-client load (server anon + file): ztreamer 0.64 + 17.38 GiB", ""],
+   ["; lightwalletd 0.49 + 0.02 GiB (+ 0.47 GiB Zakura)", "lw"],
+   ["; zingod 0.98 + 23.31 GiB (+ 0.18 GiB Zakura)", "zg"],
+   ["; zinder 0.44 + 0.10 GiB (+ 0.18 GiB Zakura)", "zn"],
+   [". Restart to serving: 54.1 s on ztreamer direct (includes opening embedded Zakura)", ""],
+   [", 0.1 s on lightwalletd", "lw"],
+   [", 2.2 s on zingod direct (1.2 s snapshot)", "zg"],
+   [", 5.3 s on zinder", "zn"],
+   [".", ""]
+  ]
+ ],
+ "labels": [
+  "<strong>ztreamer direct</strong>: <code>ztreamerd v0.3.0 --zakura-config ... --max-tip-age 0</code>, empty index. Embedded Zakura 1.9.0 runs in-process on the frozen archive state; after block sync, ztreamer builds its note commitment trees.",
+  [["<strong>lightwalletd</strong>: v0.6.3 against standalone Zakura 1.9.0 over JSON-RPC, with <code>--no-tls-very-insecure</code> and default limits. Builds its compact-block cache from genesis.", "lw"]],
+  [["<strong>zingod direct</strong>: v1.2.0 with <code>generate-config</code> defaults and standalone Zakura 1.9.0 as its one trusted validator (<code>legacy_rpc</code>), empty data directory. Builds all six indexes from the node.", "zg"]],
+  [["<strong>zingod snapshot</strong>: as zingod direct, with <code>[snapshot] manifest = \"https://snapshots.zingolabs.dev/zingod-snapshot-1.0.0/manifest.json\"</code> (height 3,544,662). Installs the snapshot, then syncs the 87,775-block tail to 3,632,437 from Zakura.", "zg"]],
+  [["<strong>zinder</strong>: v0.33.1 official release binary (<code>zinder serve --preset light-wallet</code>) against standalone Zakura 1.9.0 (JSON-RPC + indexer gRPC), empty data directory, all serving and RocksDB defaults intact (with <code>compat.stale_tip_limit_ms = 0</code> so <code>/readyz</code> accepts the frozen archive tip). Builds canonical RocksDB store with every-block tree-state densification.", "zn"]]
+ ],
+ "caveats": [
+  ["One run per server, sequential on the same host (server and client share the machine over loopback; 1-minute load averages before runs ranged from 0.08 to 14.81 due to back-to-back execution and disk cleanup). Because outbound P2P ports (TCP 8233 and UDP 8234) were unreachable in this environment, every run used the same frozen Zakura 1.9.0 Mainnet archive state at height 3,632,437 (<code>debug_force_finished_sync = true</code>, offline P2P), so all servers indexed and served the exact same tip and fixed interval (419,200–3,631,437; 3,212,238 blocks) with zero tip drift. <code>ztreamer-snapshot</code> was omitted because the live published snapshot at <code>https://snapshot.ztreamer.sh/mainnet</code> (<code>sealed_through = 3,638,999</code>) is 6,562 blocks ahead of the frozen 3,632,437 archive and ztreamer's trustless importer requires the local node to attest every imported epoch. Each server's index directory was removed after its final run (<code>wallet</code> or <code>restart</code>) once <code>index-size.txt</code> was recorded, keeping ~400 GiB free on the system NVMe throughout. ", ""],
+  ["On the frozen offline archive (tip age ~2 days), <code>ztreamer</code>'s embedded Zakura mempool is inactive (so <code>GetMempoolTx</code> fails warmup) and ", ""],
+  ["<code>zingod v1.2.0</code> benches its validator for live-tip RPC forwarding (so <code>GetMempoolTx</code>, <code>GetTransaction</code>, and <code>GetTaddressTxids/Transactions</code> for the quiet address fail warmup, while indexed RPCs and <code>zcash-walletsync-bench</code> transparent/enhance steps continue to serve normally). Also, <code>zingod</code> kept <code>/status</code> <code>state=\"syncing\"</code> due to tip age even after <code>chain.served</code> reached 3,632,437 and all six indexes finalized; the harness detected sync completion on <code>chain.served >= tip</code> with all indexes finalized. ", "zg"],
+  ["For <code>zinder</code>, <code>sample.py</code> aggregates the entire process tree rooted at the <code>zinder serve</code> supervisor (supervisor + <code>ingest</code> + <code>compat-lightwalletd</code> subprocesses) so total CPU, RSS, and I/O are reported honestly.", "zn"]
+ ],
+ "sync_text": [
+  ["ztreamer direct is the only server that reads the Zakura state in process: it read 524.6 GiB from disk and reached serving at height 3,632,437 in 176.4 s (20,591 blocks/s), then finished building its note commitment trees at 298.3 s total. ", ""],
+  ["All other servers read blocks over JSON-RPC from the standalone Zakura 1.9.0 node: ", "any"],
+  ["lightwalletd took 5,036.7 s (721 blocks/s)", "lw"],
+  [", zingod direct took 639.7 s (5,677 blocks/s)", "zg"],
+  [", and zinder took 1,125.7 s (3,227 blocks/s, including every-block tree-state densification during construction)", "zn"],
+  [". ", "any"],
+  ["zingod from its snapshot took 3,990.0 s (1.11 h), bound almost entirely by the 44.9 GB download at ~11.4 MB/s on this network (1h06m to download and unpack, then 5 s to sync the 87,775-block tail from Zakura).", "zg"]
+ ],
+ "snapshot_text": [
+  ["zingod snapshot downloads and unpacks all six indexes up to height 3,544,662 from <code>https://snapshots.zingolabs.dev/zingod-snapshot-1.0.0/manifest.json</code> and then syncs the remaining 87,775-block tail from standalone Zakura. On this host and network (where the snapshot downloaded at ~11.4 MB/s), direct sync from the local Zakura archive was 6.2× faster (10.7 min vs 66.5 min), though the snapshot used 31× less CPU (176 s vs 5,388 s) and 6× less peak RSS (2.04 GiB vs 12.25 GiB). Once synced, direct and snapshot serve at the same speed. (<code>ztreamer-snapshot</code> was omitted in this offline-archive run because the live mainnet snapshot at <code>sealed_through = 3,638,999</code> is ahead of the frozen 3,632,437 Zakura state.)", "zg"]
+ ],
+ "resource_text": [
+  ["ztreamer serves compact blocks and tree states from memory-mapped LMDB files", ""],
+  [", and zingod similarly maps its indexes", "zg"],
+  [", so their RSS under load is mostly reclaimable file-backed page cache (17.38 GiB for ztreamer", ""],
+  [", 23.31 GiB for zingod", "zg"],
+  ["). ", ""],
+  ["zinder runs RocksDB with an explicit 512 MiB block-cache budget and stays remarkably lean: 2.12 GiB total peak RSS during sync (0.96 GiB for Zinder's three processes + 1.16 GiB for Zakura) and just 0.55 GiB under 64-client load (+ 0.18 GiB Zakura). ", "zn"],
+  ["lightwalletd also keeps a small heap (0.50 GiB under load), but spends roughly 10× more CPU per block served than ztreamer in the 10,000-block concurrency suite (14.8k vs 147.8k blocks/CPU-s). ", "lw"],
+  ["On single-stream workloads, ztreamer achieves the highest CPU efficiency (776k blocks/CPU-s on wallet download, 687k on ranges", ""],
+  [", vs 504k / 419k on zingod", "zg"],
+  [", 227k / 224k on zinder", "zn"],
+  [", 39k / 41k on lightwalletd", "lw"],
+  [").", ""]
+ ],
+ "restart_text": [
+  ["Restart times measure from process launch on the completed index until serving the tip. ztreamer direct takes 54.1 s because it opens the embedded Zakura state inside the same process; ", ""],
+  ["standalone servers attach to the already-running Zakura node: ", "any"],
+  ["lightwalletd restarts in 0.1 s", "lw"],
+  [", zingod in 1.2–2.2 s", "zg"],
+  [", and zinder in 5.3 s", "zn"],
+  [".", ""]
+ ],
+ "serving_text": [
+  ["ztreamer v0.3.0 leads on single-stream range latency (4.37 ms for 10k blocks, 41 µs for 10 blocks), tail latency under high concurrency (3.09 s p99 at 64 clients, 4.93 s at 256 clients), and GetSubtreeRoots throughput (147,942 req/s at 64 workers). ", ""],
+  ["zinder v0.33.1 leads on peak concurrent 10,000-block throughput (1.31 M blocks/s at 64 clients and 1.24 M blocks/s at 256 clients with zero errors), while matching ztreamer closely on single-stream 10k range latency (4.45 ms) and wallet download (22.52 s). ", "zn"],
+  ["zingod v1.2.0 leads on GetTreeState throughput under load (112,843–114,782 req/s at 64 workers) and matches ztreamer on wallet download (22.17 s) and 64-client 10k throughput (0.97 M blocks/s), but refuses connections at 128 and 256 clients under its default per-IP limit. ", "zg"],
+  ["lightwalletd v0.6.3 is 3×–23× slower on block ranges and forwards GetTreeState to Zakura (211.5 ms p50).", "lw"]
+ ],
+ "concurrency_note": [
+  ["ztreamer v0.3.0 and ", ""],
+  ["zinder v0.33.1 ", "zn"],
+  ["completed every concurrency level from 1 to 256 clients (both 10,000-block and 100-block requests) with zero errors. ", ""],
+  ["zingod's default <code>max_connections_per_ip</code> is 128, and every client connects from 127.0.0.1, so 128- and 256-client levels failed warmup; production deployments spread wallets across many client IPs. ", "zg"],
+  ["lightwalletd returned \"too many requests being received at once; retry shortly\" on the 100-block suite at 128 (48 errors) and 256 (307 errors) clients.", "lw"]
+ ],
+ "cbb_text": "cbb starts N wallets at once, each on its own connection, and has each wallet fetch 50 GetBlockRange requests of 100 blocks from height 2,000,000. In tree mode each wallet also calls GetTreeState every 5 ranges; BlockRange-only mode skips that. Each level runs a cold pass then a warm pass. \"ok req/s\" counts successful requests only.",
+ "errors": [
+  "<strong>ztreamer v0.3.0</strong>: zero errors across all 44 ghz runs, all 16 cbb runs, and all concurrency levels up to 256 clients. In the latency suite, <code>GetMempoolTx</code> failed warmup with <code>mempool is not active: wait for Zakura to sync to the tip</code> because the frozen offline Zakura archive has an inactive mempool.",
+  [["<strong>zinder v0.33.1</strong>: zero errors across all 18 latency cases (including <code>GetMempoolTx</code>), all range sizes, all concurrency levels up to 256 clients, and all 16 cbb runs (50–200 wallets). Across all 44 ghz runs (~40M+ requests), a single request out of 2,554,026 in <code>GetLightdInfo</code> at 256 workers returned <code>Unavailable: server is receiving too many requests at once; retry with backoff</code>.", "zn"]],
+  [["<strong>zingod v1.2.0, concurrency and ghz at 128–256 clients</strong>: default <code>max_connections_per_ip = 128</code> refused loopback connections, failing warmup on 128- and 256-client concurrency levels (both 10k and 100 blocks) and rejecting connections in 256-worker ghz (e.g. 2,295,776 errors on <code>GetLatestBlock/256</code>). In cbb, 100 wallets succeeded with zero errors (improved over v1.1.0), while 150 and 200 wallets hit the per-IP work-stream limit: 1,320/9,000 and 4,320/12,000 errors in tree mode, and 1,100/7,500 and 3,600/10,000 errors in BlockRange-only mode.", "zg"]],
+  [["<strong>zingod v1.2.0, unimplemented and frozen-tip RPCs</strong>: <code>GetBlockNullifiers</code> returned <code>Unimplemented: /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockNullifiers: no such method</code> across all ghz levels. On the frozen ~2-day-old offline archive, zingod benched its validator for live-tip forwarding, causing warmup failures in the latency suite on <code>GetMempoolTx</code>, <code>GetTransaction/0</code>, <code>GetTransaction/1</code>, <code>GetTaddressTxids/quiet</code>, and <code>GetTaddressTransactions/quiet</code> (<code>no member to ask (benched, down or catching up)</code>); this is an artifact of the frozen offline archive rather than a live-node defect.", "zg"]],
+  [["<strong>lightwalletd v0.6.3</strong>: <code>concurrency-100</code> failed at 128 clients (48 errors) and 256 clients (307 errors) with <code>too many requests being received at once; retry shortly</code>. In cbb tree mode, <code>GetTreeState</code> triggered Zakura HTTP 429s (<code>Too many connections</code>) from 100 wallets upward: 24/6,000 (100), 661/9,000 (150), and 1,252/12,000 (200) errors; BlockRange-only had 145/10,000 errors at 200 wallets. In 256-worker ghz, <code>GetTreeState</code> failed 514,429 requests with HTTP 429, and <code>GetLatestBlock</code>, <code>GetLatestTreeState</code>, <code>GetLightdInfo</code>, <code>GetBlock</code>, and <code>GetBlockNullifiers</code> also logged server-side overload errors.", "lw"]],
+  "<strong>All servers, ghz</strong>: at the 15 s deadline each ghz level records a handful of teardown errors (<code>use of closed network connection</code>) for workers mid-read when ghz closes its connections; these client artifacts are excluded from error counts."
+ ],
+ "data_links": "<a href=\"benchmarks/2026-12-04/data/summary.csv\">All scenario summaries</a> · <a href=\"benchmarks/2026-12-04/data/samples.csv\">Request samples</a> · <a href=\"benchmarks/2026-12-04/data/ghz.csv\">ghz results</a> · <a href=\"benchmarks/2026-12-04/data/wallet.csv\">zcash-walletsync-bench and cbb</a> · <a href=\"benchmarks/2026-12-04/data/resources.csv\">Resource samples</a> · <a href=\"benchmarks/2026-12-04/data/disk.csv\">Index sizes</a> · <a href=\"benchmarks/2026-12-04/data/phases.csv\">Phases</a> · <a href=\"benchmarks/2026-12-04/numbers.json\">All numbers</a>. Previous benchmarks: <a href=\"benchmarks-2026-11.html\">November 2026 (ztreamer v0.2.0)</a> · <a href=\"benchmarks-2026-09.html\">September 2026 (ztreamer v0.1.0 vs v0.0.1)</a>.",
+ "data_links_md": "Site page: `site/benchmarks.html` (archived November v0.2.0 page: `site/benchmarks-2026-11.html`; archived September v0.1.0 page: `site/benchmarks-2026-09.html`). Data: `site/benchmarks/2026-12-04/` (summary.csv, samples.csv, ghz.csv, wallet.csv, resources.csv, disk.csv, phases.csv, numbers.json, SVG and PNG plots, plus `v/<key>/` toggle variants). Harness: `benchmarks/2026-12-v0.3.0-blog/harness/` (`run-all.sh`, `run-main.sh`, `run-restart.sh`, `run-wallet.sh`, `serve.sh`, `sample.py`, `report.py`, `page.py`) and `meta.json`. Full run directories with every log and raw `zcash-walletsync-bench` (`lwb/`) and `cbb` outputs: `~/bench-2026-12/runs/`.",
+ "lwb_text": "<a href=\"https://github.com/zcashlabs/zcash-walletsync-bench\">zcash-walletsync-bench</a> replays wallet sessions modeled on real Zcash wallets (the vizor, zingo and librustzcash profiles): app open, catch-up after an hour, a day and a week, first sync of 1,000 to 50,000 blocks, transaction enhancement, transparent queries and a mixed session. Zcash Labs, which also makes ztreamer, maintains it. It ran its standard suite against each server alone over loopback with default repetitions and soak disabled. Times are medians with the 95 % confidence interval of the median. Some sessions take the same time on every server (such as ~0.20 s for enhance and ~4.0 s for mixed) because the wallet profile sets their pacing."
+}

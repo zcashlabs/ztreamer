@@ -66,5 +66,5 @@
 .benchmark-report .server-toggles{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;position:sticky;top:var(--toggles-top,0);z-index:5;margin:1.5rem 0;padding:.6rem 0;background:var(--bg)}
 .benchmark-report .server-toggles .lead{font:500 .6875rem/1.6 var(--mono);color:var(--dim);letter-spacing:.14em;text-transform:uppercase;margin-right:.3rem}
 .benchmark-report .server-toggles .compare-toggle{margin:0;padding:.5rem .85rem}
-.hide-lw [data-srv~="lw"],.hide-zg [data-srv~="zg"],.hide-lw.hide-zg [data-srv~="any"]{display:none!important}
+.hide-lw [data-srv~="lw"],.hide-zg [data-srv~="zg"],.hide-zn [data-srv~="zn"],.benchmarks-page:not(.bench-2026-12).hide-lw.hide-zg [data-srv~="any"],.bench-2026-12.hide-lw.hide-zg.hide-zn [data-srv~="any"]{display:none!important}
 .benchmark-report section{scroll-margin-top:8.5rem}

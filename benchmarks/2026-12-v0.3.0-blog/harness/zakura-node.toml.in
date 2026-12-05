@@ -1,0 +1,25 @@
+# zakura for the standalone-node runs: frozen Mainnet archive state (height 3,632,437),
+# offline mode (no outbound P2P, identical chain tip across every server run), plus the
+# indexer gRPC listener for zinder's optional streaming mempool source.
+[network]
+network = "Mainnet"
+listen_addr = "127.0.0.1:18233"
+cache_dir = "@ROOT@/zakura-network"
+identity_dir = "@ROOT@/zakura-identity"
+initial_mainnet_peers = []
+peerset_initial_target_size = 0
+
+[network.zakura]
+listen_addr = "127.0.0.1:18234"
+bootstrap_peers = []
+
+[state]
+cache_dir = "@ZAKURA_CACHE@"
+delete_old_database = false
+storage_mode = "archive"
+
+[rpc]
+listen_addr = "127.0.0.1:8232"
+indexer_listen_addr = "127.0.0.1:8230"
+enable_cookie_auth = false
+debug_force_finished_sync = true

@@ -1,0 +1,19 @@
+# zinder for the benchmark: `zinder serve --preset light-wallet` defaults (v0.33.1), pointed at
+# the standalone zakurad JSON-RPC and indexer gRPC with its data directory under the run directory.
+# stale_tip_limit_ms = 0 disables the wall-clock tip-age readiness alarm on the frozen archive.
+[network]
+name = "zcash-mainnet"
+
+[node]
+json_rpc_addr = "http://127.0.0.1:8232"
+indexer_grpc_addr = "http://127.0.0.1:8230"
+
+[storage]
+data_dir = "@DATA@"
+
+[compat]
+listen_addr = "127.0.0.1:9067"
+stale_tip_limit_ms = 0
+
+[ops]
+listen_addr = "127.0.0.1:9108"
