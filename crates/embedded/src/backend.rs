@@ -10,18 +10,20 @@ use zakura_chain::{
     parameters::Network,
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, Transaction, UnminedTx, zip317},
-    transparent,
 };
-use zakura_state::{ReadRequest, ReadResponse, ReadStateService};
+use zakura_state::{OutputLocation, ReadRequest, ReadResponse, ReadStateService};
 use ztreamer_backend::{
-    AddressUtxo, AddressUtxoOutput, BackendError, BlockHandle, MinedTransaction, StandardFee,
-    StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, BackendError, BlockHandle, MinedTransaction, StandardFee, StateBackend,
+    Submission, Subtrees, TransparentAddress, TreeState,
 };
 
-use crate::{NodeClient, submission::submission};
+use crate::{NodeClient, pq, submission::submission};
 
 /// The lowest standard fee that Zakura's `getstandardfee` gives, in zatoshis per logical action.
 const MIN_STANDARD_FEE: u64 = 1_000;
+
+/// The attempts [`InProcessBackend::read_pair_at_one_tip`] makes before it gives up.
+const ONE_TIP_ATTEMPTS: usize = 4;
 
 /// The embedded Zakura node, reached in-process.
 ///
@@ -65,25 +67,70 @@ impl InProcessBackend {
             .await
             .map_err(|error| BackendError::Unavailable(format!("Zakura read failed: {error}")))
     }
-}
 
-fn legacy_address(address: TransparentAddress) -> Result<transparent::Address, BackendError> {
-    match address {
-        TransparentAddress::Legacy(address) => Ok(address),
-        TransparentAddress::Pq { .. } => Err(BackendError::Unimplemented(
-            "embedded Zakura does not yet index post-quantum transparent addresses".into(),
-        )),
+    async fn tip(&self) -> Result<Option<(block::Height, block::Hash)>, BackendError> {
+        match self.read(ReadRequest::Tip).await? {
+            ReadResponse::Tip(tip) => Ok(tip),
+            _ => Err(unexpected("tip")),
+        }
     }
-}
 
-fn legacy_addresses(
-    addresses: HashSet<TransparentAddress>,
-) -> Result<HashSet<transparent::Address>, BackendError> {
-    addresses.into_iter().map(legacy_address).collect()
+    /// Reads two requests at one best chain tip, retrying if the tip moves between them so a
+    /// block moving a coin between legacy and PQ outputs cannot be double-counted or missed.
+    async fn read_pair_at_one_tip(
+        &self,
+        first: ReadRequest,
+        second: ReadRequest,
+    ) -> Result<(ReadResponse, ReadResponse), BackendError> {
+        for _ in 0..ONE_TIP_ATTEMPTS {
+            let tip_before = self.tip().await?;
+            let (first_response, second_response) =
+                tokio::try_join!(self.read(first.clone()), self.read(second.clone()))?;
+            if self.tip().await? == tip_before {
+                return Ok((first_response, second_response));
+            }
+        }
+        Err(BackendError::Unavailable(
+            "the best chain changed during every attempt to read it, try again".into(),
+        ))
+    }
 }
 
 fn unexpected(what: &str) -> BackendError {
     BackendError::Unexpected(format!("unexpected {what} response"))
+}
+
+fn parse_legacy_balance(response: ReadResponse) -> Result<Amount<NonNegative>, BackendError> {
+    match response {
+        ReadResponse::AddressBalance { balance, .. } => Ok(balance),
+        _ => Err(unexpected("address balance")),
+    }
+}
+
+fn parse_pq_balance(response: ReadResponse) -> Result<Amount<NonNegative>, BackendError> {
+    match response {
+        ReadResponse::PqKeyBalance { balance, .. } => Ok(balance),
+        _ => Err(unexpected("PQ key balance")),
+    }
+}
+
+fn parse_legacy_utxos(
+    response: ReadResponse,
+) -> Result<Vec<(OutputLocation, AddressUtxo)>, BackendError> {
+    match response {
+        ReadResponse::AddressUtxos(utxos) => Ok(pq::legacy_utxos_located(utxos)),
+        _ => Err(unexpected("address UTXO")),
+    }
+}
+
+fn parse_pq_utxos(
+    network: &Network,
+    response: ReadResponse,
+) -> Result<Vec<(OutputLocation, AddressUtxo)>, BackendError> {
+    match response {
+        ReadResponse::PqKeyUtxos(utxos) => Ok(pq::pq_utxos_located(network, utxos)),
+        _ => Err(unexpected("PQ key UTXO")),
+    }
 }
 
 /// Zakura's mempool futures are not `Send`, so they run on a blocking thread with their own
@@ -106,10 +153,7 @@ impl StateBackend for InProcessBackend {
     }
 
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
-        match self.read(ReadRequest::Tip).await? {
-            ReadResponse::Tip(tip) => Ok(tip.map(|(height, _)| height)),
-            _ => Err(unexpected("tip")),
-        }
+        Ok(self.tip().await?.map(|(height, _)| height))
     }
 
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
@@ -203,19 +247,45 @@ impl StateBackend for InProcessBackend {
         }
     }
 
+    /// Returns `true` when post-quantum transparent queries are enabled on this embedded node.
+    ///
+    /// Per the provisional `0x04` PQ receiver policy (`pqt-ua-1`), post-quantum transparent
+    /// addresses are only served on Regtest, and only while Zakura's transparent indexes are
+    /// available (pruned checkpoint sync skips those indexes).
+    fn supports_pq_transparent(&self) -> bool {
+        self.network().is_regtest() && self.read.db().check_transparent_indexes_available().is_ok()
+    }
+
     async fn address_transaction_ids(
         &self,
         address: TransparentAddress,
         heights: RangeInclusive<block::Height>,
     ) -> Result<Vec<transaction::Hash>, BackendError> {
-        let address = legacy_address(address)?;
-        let request = ReadRequest::TransactionIdsByAddresses {
-            addresses: HashSet::from([address]),
-            height_range: heights,
-        };
-        match self.read(request).await? {
-            ReadResponse::AddressesTransactionIds(ids) => Ok(ids.into_values().collect()),
-            _ => Err(unexpected("address transaction")),
+        match address {
+            TransparentAddress::Legacy(address) => {
+                let request = ReadRequest::TransactionIdsByAddresses {
+                    addresses: HashSet::from([address]),
+                    height_range: heights,
+                };
+                match self.read(request).await? {
+                    ReadResponse::AddressesTransactionIds(ids) => Ok(ids.into_values().collect()),
+                    _ => Err(unexpected("address transaction")),
+                }
+            }
+            TransparentAddress::Pq { lock, .. } => {
+                if !self.supports_pq_transparent() {
+                    return Err(pq::pq_unimplemented());
+                }
+                let lock = pq::to_zakura_lock(lock)?;
+                let request = ReadRequest::TransactionIdsByPqKeys {
+                    keys: HashSet::from([lock]),
+                    height_range: heights,
+                };
+                match self.read(request).await? {
+                    ReadResponse::PqKeysTransactionIds(ids) => Ok(ids.into_values().collect()),
+                    _ => Err(unexpected("PQ key transaction")),
+                }
+            }
         }
     }
 
@@ -223,10 +293,27 @@ impl StateBackend for InProcessBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Amount<NonNegative>, BackendError> {
-        let addresses = legacy_addresses(addresses)?;
-        match self.read(ReadRequest::AddressBalance(addresses)).await? {
-            ReadResponse::AddressBalance { balance, .. } => Ok(balance),
-            _ => Err(unexpected("address balance")),
+        let (legacy, pq_keys) = pq::partition_addresses(addresses, self.supports_pq_transparent())?;
+        match (legacy.is_empty(), pq_keys.is_empty()) {
+            (_, true) => {
+                parse_legacy_balance(self.read(ReadRequest::AddressBalance(legacy)).await?)
+            }
+            (true, false) => parse_pq_balance(self.read(ReadRequest::PqKeyBalance(pq_keys)).await?),
+            (false, false) => {
+                let (legacy, pq_total) = self
+                    .read_pair_at_one_tip(
+                        ReadRequest::AddressBalance(legacy),
+                        ReadRequest::PqKeyBalance(pq_keys),
+                    )
+                    .await?;
+                let legacy = parse_legacy_balance(legacy)?;
+                let pq_total = parse_pq_balance(pq_total)?;
+                (legacy + pq_total).map_err(|error| {
+                    BackendError::Unexpected(format!(
+                        "combined transparent balance overflowed: {error}"
+                    ))
+                })
+            }
         }
     }
 
@@ -234,21 +321,32 @@ impl StateBackend for InProcessBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError> {
-        let addresses = legacy_addresses(addresses)?;
-        match self.read(ReadRequest::UtxosByAddresses(addresses)).await? {
-            ReadResponse::AddressUtxos(utxos) => Ok(utxos
-                .utxos()
-                .map(|(address, txid, location, output)| AddressUtxo {
-                    address: TransparentAddress::Legacy(address),
-                    outpoint: transparent::OutPoint {
-                        hash: *txid,
-                        index: location.output_index().index(),
-                    },
-                    output: AddressUtxoOutput::Legacy(output.clone()),
-                    height: location.height(),
-                })
-                .collect()),
-            _ => Err(unexpected("address UTXO")),
+        let (legacy, pq_keys) = pq::partition_addresses(addresses, self.supports_pq_transparent())?;
+        match (legacy.is_empty(), pq_keys.is_empty()) {
+            (_, true) => {
+                Ok(parse_legacy_utxos(self.read(ReadRequest::UtxosByAddresses(legacy)).await?)?
+                    .into_iter()
+                    .map(|(_, utxo)| utxo)
+                    .collect())
+            }
+            (true, false) => Ok(parse_pq_utxos(
+                &self.network(),
+                self.read(ReadRequest::UtxosByPqKeys(pq_keys)).await?,
+            )?
+            .into_iter()
+            .map(|(_, utxo)| utxo)
+            .collect()),
+            (false, false) => {
+                let (legacy, pq_utxos) = self
+                    .read_pair_at_one_tip(
+                        ReadRequest::UtxosByAddresses(legacy),
+                        ReadRequest::UtxosByPqKeys(pq_keys),
+                    )
+                    .await?;
+                let legacy = parse_legacy_utxos(legacy)?;
+                let pq_utxos = parse_pq_utxos(&self.network(), pq_utxos)?;
+                Ok(pq::merge_utxos(legacy, pq_utxos))
+            }
         }
     }
 

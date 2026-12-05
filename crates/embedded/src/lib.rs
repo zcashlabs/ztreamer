@@ -9,6 +9,7 @@ mod client;
 mod error;
 mod finalized;
 mod head;
+mod pq;
 mod submission;
 
 pub use backend::InProcessBackend;
