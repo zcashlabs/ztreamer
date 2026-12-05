@@ -56,8 +56,8 @@ ztreamer-snapshot = { path = "../snapshot", version = "0.3.0" }
 ztreamer-sync = { path = "../sync", version = "0.3.0" }
 
 [dev-dependencies]
-base64 = "0.23"
 hex = "0.4"
+base64 = "0.23"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
 zakura-test.workspace = true
