@@ -20,7 +20,14 @@
           pname = "ztreamerd";
           version = "0.3.0";
           src = pkgs.lib.cleanSource ./.;
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            outputHashes = {
+              "zakura-1.9.0" = "sha256-eyiBYeEAKtK7BEt1M8DauzFL3YzjhmNfjJgD/VjlDno=";
+              "zakura-address-6.0.0-rc.1" = "sha256-wHxVm+kq37Duf4IJLk6W+EQOvMoaYgPuT5/9JQdDgnU=";
+              "zpq-sha2-160-0.1.0" = "sha256-0yo9uyFv//SPSgE5VOP0FKaFPH8ZbHrgzRHSvkXVccg=";
+            };
+          };
           nativeBuildInputs = with pkgs; [
             protobuf
             pkg-config
