@@ -35,6 +35,7 @@ ztreamer-sync = { path = "../sync", version = "0.3.0" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 tokio-stream = "0.1"
+zakura-chain = { workspace = true, features = ["nu8-private"] }
 zakura-test.workspace = true
 ztreamer-protocol = { path = "../protocol" }
 ztreamer-service = { path = "../service", features = ["test-utils"] }
