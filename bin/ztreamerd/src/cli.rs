@@ -123,7 +123,8 @@ struct DaemonArgs {
     /// Maximum age in seconds of the header time of the served tip. When the tip is older, the
     /// standard gRPC health (grpc.health.v1, service "") is NOT_SERVING. The health is also
     /// NOT_SERVING when no head poll of the node succeeded in the last 30 s, and during deep
-    /// reorg recovery. 0 turns the age check off.
+    /// reorg recovery. 0 turns the age check off; Regtest always turns it off (in both embedded
+    /// and remote mode).
     #[arg(
         long,
         value_name = "SECONDS",

@@ -23,6 +23,7 @@ use ztreamer_embedded::NodeClient;
 use ztreamer_protocol::p2p::SERVICE_ID;
 
 use super::*;
+use crate::test_utils::run_in_subprocess;
 
 /// [`Supervisor::run`], with a panic when it does not finish within five seconds.
 async fn run_within_five_seconds(
@@ -282,22 +283,6 @@ impl Service for RegistrationProbe {
     fn remove_peer(&self, _peer: &ZakuraPeerId, _conn_id: ZakuraConnId) {}
 }
 
-// A node sets a process-global shutdown flag, so each lifecycle needs its
-// own process even when the suite is run with the standard Cargo harness.
-fn run_in_subprocess(test: &str) -> bool {
-    const CHILD: &str = "ZTREAMER_NODE_TEST_CHILD";
-    if std::env::var(CHILD).as_deref() == Ok(test) {
-        return false;
-    }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD, test)
-        .status()
-        .expect("lifecycle test subprocess starts");
-    assert!(status.success(), "lifecycle test subprocess failed: {status}");
-    true
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedded_node_stops_after_application_completion() {
     if run_in_subprocess("lifecycle::tests::embedded_node_stops_after_application_completion") {
@@ -326,6 +311,7 @@ async fn embedded_node_lifecycle(stop_by_signal: bool) {
     config.network.listen_addr = "127.0.0.1:0".parse().expect("valid test address");
     config.network.p2p_stack = zakura_network::P2pStack::Dual;
     config.network.initial_mainnet_peers.clear();
+    config.network.initial_testnet_peers.clear();
     config.network.cache_dir = zakura_network::CacheDir::disabled();
     config.network.identity_dir = identity_dir.path().to_owned();
     config.network.zakura.listen_addr = Some(native_addr);

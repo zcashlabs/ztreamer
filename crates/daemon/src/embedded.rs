@@ -34,7 +34,23 @@ impl EmbeddedNode {
         let config = ZakuradConfig::load(zakura_config)
             .map_err(|error| eyre!(error))
             .wrap_err("load Zakura configuration")?;
+        Self::from_config(config)
+    }
+
+    /// Builds an embedded node from `config`. It fails when `config` sets the tracing or the
+    /// metrics of Zakura: see [`reject_zakura_telemetry`].
+    ///
+    /// On Regtest, clears `initial_testnet_peers` when it still equals the stock Testnet seed set
+    /// so solo or offline Regtest nodes do not block on DNS resolution, while preserving any
+    /// customized peer list.
+    pub(crate) fn from_config(mut config: ZakuradConfig) -> Result<Self> {
         reject_zakura_telemetry(&config)?;
+        if config.network.network.is_regtest()
+            && config.network.initial_testnet_peers
+                == ZakuradConfig::default().network.initial_testnet_peers
+        {
+            config.network.initial_testnet_peers.clear();
+        }
         Ok(Self { config })
     }
 
@@ -190,7 +206,23 @@ fn reject_zakura_telemetry(config: &ZakuradConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::{net::UdpSocket, num::NonZeroUsize, time::Duration};
+
+    use tokio::time::timeout;
+    use tonic::transport::{Endpoint, Server};
+    use tonic_health::pb::{
+        HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
+    };
+    use zakura_chain::block::genesis::regtest_genesis_block;
+    use ztreamer_sync::pipeline::PipelineConfig;
+
     use super::*;
+    use crate::{
+        DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, ServerConfig, SyncConfig,
+        launcher::Launcher,
+        telemetry::GrpcSpan,
+        test_utils::{free_addr, latest_block_at, run_in_subprocess},
+    };
 
     fn load(toml: &str) -> Result<EmbeddedNode> {
         let dir = tempfile::tempdir().unwrap();
@@ -201,7 +233,11 @@ mod tests {
 
     #[test]
     fn loads_a_configuration_with_no_telemetry_section() {
-        load("[network]\nnetwork = \"Testnet\"\n").unwrap();
+        let node = load("[network]\nnetwork = \"Testnet\"\n").unwrap();
+        assert_eq!(
+            node.config.network.initial_testnet_peers,
+            zakura_network::Config::default().initial_testnet_peers
+        );
     }
 
     #[test]
@@ -214,5 +250,103 @@ mod tests {
     fn rejects_a_metrics_section() {
         let error = load("[metrics]\nendpoint_addr = \"127.0.0.1:9000\"\n").unwrap_err();
         assert!(error.to_string().contains("[metrics]"), "{error:#}");
+    }
+
+    #[test]
+    fn regtest_clears_default_testnet_peers_and_preserves_explicit_peers() {
+        let loaded_default = load("[network]\nnetwork = \"Regtest\"\n").unwrap();
+        assert!(loaded_default.config.network.initial_testnet_peers.is_empty());
+
+        let loaded_explicit = load(
+            "[network]\nnetwork = \"Regtest\"\ninitial_testnet_peers = [\"127.0.0.1:18233\"]\n",
+        )
+        .unwrap();
+        let peers: Vec<_> = loaded_explicit
+            .config
+            .network
+            .initial_testnet_peers
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(peers, ["127.0.0.1:18233"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn solo_regtest_embedded_node_serves_genesis_and_reports_serving() {
+        if run_in_subprocess(
+            "embedded::tests::solo_regtest_embedded_node_serves_genesis_and_reports_serving",
+        ) {
+            return;
+        }
+        let _guard = zakura_test::init();
+        let native_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let native_addr = native_socket.local_addr().unwrap();
+        drop(native_socket);
+        let identity_dir = tempfile::tempdir().unwrap();
+        let index_dir = tempfile::tempdir().unwrap();
+
+        let mut zakura_config = ZakuradConfig::default();
+        zakura_config.network.network = Network::new_regtest(Default::default());
+        zakura_config.network.listen_addr = "127.0.0.1:0".parse().unwrap();
+        zakura_config.network.p2p_stack = zakura_network::P2pStack::Dual;
+        zakura_config.network.initial_mainnet_peers.clear();
+        zakura_config.network.cache_dir = zakura_network::CacheDir::disabled();
+        zakura_config.network.identity_dir = identity_dir.path().to_owned();
+        zakura_config.network.zakura.listen_addr = Some(native_addr);
+        zakura_config.network.zakura.bootstrap_peers.clear();
+        zakura_config.state = zakura_state::Config::ephemeral();
+
+        let node = EmbeddedNode::from_config(zakura_config).unwrap();
+
+        let grpc = free_addr();
+        let daemon_config = DaemonConfig {
+            index: IndexConfig {
+                dir: index_dir.path().to_owned(),
+                map_size: NonZeroUsize::new(64 << 20).unwrap(),
+            },
+            sync: SyncConfig {
+                pipeline: PipelineConfig::default(),
+                index_only: false,
+                trees: true,
+            },
+            servers: ServerConfig {
+                grpc_listen: grpc,
+                tls: None,
+                metrics_listen: free_addr(),
+                ping_very_insecure: false,
+                limits: GrpcLimits::default(),
+                readiness: ReadinessConfig::default(),
+            },
+            mode: Mode::Embedded { zakura_config: None },
+        };
+
+        let signal = CancellationToken::new();
+        let received = signal.clone().cancelled_owned();
+        let daemon = tokio::spawn(
+            Launcher::new(daemon_config, Server::builder().layer(GrpcSpan::layer())).run(
+                node,
+                async move {
+                    received.await;
+                    Ok(())
+                },
+            ),
+        );
+
+        let genesis_hash = regtest_genesis_block().hash();
+        let latest = latest_block_at(grpc, 0, Duration::from_secs(30)).await;
+        assert_eq!(latest.height, 0);
+        assert_eq!(latest.hash, genesis_hash.0);
+
+        let channel =
+            Endpoint::from_shared(format!("http://{grpc}")).unwrap().connect().await.unwrap();
+        let health = HealthClient::new(channel)
+            .check(HealthCheckRequest { service: String::new() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(health.status(), ServingStatus::Serving);
+
+        signal.cancel();
+        timeout(Duration::from_secs(30), daemon).await.unwrap().unwrap().unwrap();
     }
 }

@@ -168,10 +168,11 @@ impl Default for GrpcLimits {
 ///
 /// - the head follower runs, and no deep reorg recovery runs;
 /// - the last head poll of the node that succeeded is at most 30 s old;
-/// - the header time of the served tip is at most [`Self::max_tip_age`] old.
+/// - the header time of the served tip is at most [`Self::max_tip_age`] old (skipped on Regtest).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadinessConfig {
-    /// The maximum age of the header time of the served tip. `None` does not check the age.
+    /// The maximum age of the header time of the served tip. `None` does not check the age;
+    /// Regtest disables the age check in both embedded and remote mode.
     pub max_tip_age: Option<Duration>,
 }
 

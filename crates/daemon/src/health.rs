@@ -11,6 +11,7 @@ use tokio::{sync::watch, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tonic_health::{ServingStatus, server::HealthReporter};
 use tracing::{info, warn};
+use zakura_chain::parameters::Network;
 use ztreamer_sync::head::ServingSnapshot;
 
 use crate::config::ReadinessConfig;
@@ -112,6 +113,13 @@ impl fmt::Display for NotReady {
             ),
         }
     }
+}
+
+/// The readiness configuration for `network`. On Regtest, blocks are mined on demand and genesis
+/// alone leaves `volatile_head` empty, so tip-age enforcement is disabled while tip freshness and
+/// deep reorg recovery checks remain active.
+pub(crate) fn readiness_for_network(network: &Network, config: ReadinessConfig) -> ReadinessConfig {
+    if network.is_regtest() { ReadinessConfig { max_tip_age: None } } else { config }
 }
 
 /// The readiness of `snapshot` at `now`. The tip must be fresh
@@ -225,6 +233,15 @@ mod tests {
         let now = SystemTime::now();
         assert_eq!(check(&snapshot, ReadinessConfig::default(), now), Err(NotReady::NoTipTime));
         assert_eq!(check(&snapshot, NO_AGE_CHECK, now), Ok(()));
+    }
+
+    #[test]
+    fn regtest_disables_tip_age_check_while_other_networks_keep_it() {
+        let default = ReadinessConfig::default();
+        let regtest = Network::new_regtest(Default::default());
+        assert_eq!(readiness_for_network(&regtest, default), NO_AGE_CHECK);
+        assert_eq!(readiness_for_network(&Network::Mainnet, default), default);
+        assert_eq!(readiness_for_network(&Network::new_default_testnet(), default), default);
     }
 
     #[tokio::test]

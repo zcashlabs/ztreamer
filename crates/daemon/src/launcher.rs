@@ -29,7 +29,7 @@ use ztreamer_sync::head::{CanonicalBlockSource, HeadFollower, HeadSyncError};
 
 use crate::{
     DaemonConfig,
-    health::HealthTask,
+    health::{HealthTask, readiness_for_network},
     index_pass::{IndexPass, PassKind},
     lifecycle::{Supervisor, TaskSet},
     node::{HistoricalSource, IndexTip, Node, NodeComponents, StageContext, Tail},
@@ -184,8 +184,8 @@ impl Launcher {
         let replicator =
             ReplicatorService::new(Arc::clone(stage.index), follower.subscribe(), stage.network);
         let (reporter, health_service) = tonic_health::server::health_reporter();
-        let health =
-            HealthTask::new(reporter, follower.subscribe(), config.servers.readiness).await;
+        let readiness = readiness_for_network(stage.network, config.servers.readiness);
+        let health = HealthTask::new(reporter, follower.subscribe(), readiness).await;
         let router = add_reflection(
             grpc_server
                 .add_service(health_service)

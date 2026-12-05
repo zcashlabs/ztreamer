@@ -54,6 +54,23 @@ pub(crate) fn free_addr() -> SocketAddr {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
 }
 
+/// Runs `test` in its own test-binary subprocess because an embedded Zakura node sets a
+/// process-global shutdown flag. Returns `true` in the parent after the child passes, and `false`
+/// inside the child.
+pub(crate) fn run_in_subprocess(test: &str) -> bool {
+    const CHILD: &str = "ZTREAMER_NODE_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .status()
+        .expect("node test subprocess starts");
+    assert!(status.success(), "node test subprocess failed: {status}");
+    true
+}
+
 /// The answer to `GetLatestBlock` from the gRPC server at `grpc`, when it serves `height`. Polls
 /// every 50 ms, and panics after `wait`.
 pub(crate) async fn latest_block_at(grpc: SocketAddr, height: u32, wait: Duration) -> BlockId {
