@@ -116,39 +116,6 @@ struct DaemonArgs {
     #[arg(long, default_value_t = WorkLimits::DEFAULT_RANGES.get())]
     max_concurrent_blockrange: usize,
 
-    /// Maximum one-shot GetMempoolTx requests served at a time, over all connections. A request
-    /// waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no limit.
-    #[arg(long, default_value_t = WorkLimits::DEFAULT_MEMPOOL.get())]
-    max_concurrent_mempool: usize,
-
-    /// Maximum GetMempoolStream streams served at a time, over all connections. A request waits up
-    /// to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no limit.
-    #[arg(long, default_value_t = WorkLimits::DEFAULT_MEMPOOL_STREAMS.get())]
-    max_concurrent_mempool_streams: usize,
-
-    /// Maximum transparent-address requests (history, UTXOs, and balances) served at a time, over
-    /// all connections. A request waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets
-    /// no limit.
-    #[arg(long, default_value_t = WorkLimits::DEFAULT_ADDRESS.get())]
-    max_concurrent_address: usize,
-
-    /// Maximum uncached tree-state and subtree-root requests served at a time, over all
-    /// connections. A request waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no
-    /// limit.
-    #[arg(long, default_value_t = WorkLimits::DEFAULT_TREE_STATE.get())]
-    max_concurrent_tree_state: usize,
-
-    /// Maximum unary block requests (GetBlock and GetBlockNullifiers) served at a time, over all
-    /// connections. A request waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no
-    /// limit.
-    #[arg(long, default_value_t = WorkLimits::DEFAULT_UNARY_BLOCK.get())]
-    max_concurrent_unary_block: usize,
-
-    /// Maximum SendTransaction requests served at a time, over all connections. A request waits up
-    /// to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no limit.
-    #[arg(long, default_value_t = WorkLimits::DEFAULT_SEND_TRANSACTION.get())]
-    max_concurrent_send_transaction: usize,
-
     /// Prometheus metrics listener.
     #[arg(long, default_value = "127.0.0.1:9999")]
     metrics_listen: SocketAddr,
@@ -248,13 +215,7 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
             limits: GrpcLimits {
                 max_concurrent_streams: NonZeroU32::new(args.grpc_max_concurrent_streams),
                 work: WorkLimits::default()
-                    .with_ranges(NonZeroUsize::new(args.max_concurrent_blockrange))
-                    .with_mempool(NonZeroUsize::new(args.max_concurrent_mempool))
-                    .with_mempool_streams(NonZeroUsize::new(args.max_concurrent_mempool_streams))
-                    .with_address(NonZeroUsize::new(args.max_concurrent_address))
-                    .with_tree_state(NonZeroUsize::new(args.max_concurrent_tree_state))
-                    .with_unary_block(NonZeroUsize::new(args.max_concurrent_unary_block))
-                    .with_send_transaction(NonZeroUsize::new(args.max_concurrent_send_transaction)),
+                    .with_ranges(NonZeroUsize::new(args.max_concurrent_blockrange)),
             },
             readiness: ReadinessConfig {
                 max_tip_age: (args.max_tip_age > 0).then(|| Duration::from_secs(args.max_tip_age)),
@@ -415,68 +376,35 @@ mod tests {
     }
 
     #[test]
-    fn work_limit_flags_default_override_and_zero_disables() {
+    fn blockrange_limit_flag_defaults_overrides_and_zero_disables() {
         let limits = |flags: &[&str]| {
             let args = Cli::parse_from(["ztreamerd"].iter().chain(flags)).daemon;
             DaemonConfig::try_from(args).unwrap().servers.limits
         };
         assert_eq!(limits(&[]), GrpcLimits::default());
-
-        let custom = limits(&[
-            "--max-concurrent-blockrange",
-            "4",
-            "--max-concurrent-mempool",
-            "5",
-            "--max-concurrent-mempool-streams",
-            "10",
-            "--max-concurrent-address",
-            "6",
-            "--max-concurrent-tree-state",
-            "7",
-            "--max-concurrent-unary-block",
-            "8",
-            "--max-concurrent-send-transaction",
-            "9",
-        ]);
         assert_eq!(
-            custom.work,
-            WorkLimits::default()
-                .with_ranges(NonZeroUsize::new(4))
-                .with_mempool(NonZeroUsize::new(5))
-                .with_mempool_streams(NonZeroUsize::new(10))
-                .with_address(NonZeroUsize::new(6))
-                .with_tree_state(NonZeroUsize::new(7))
-                .with_unary_block(NonZeroUsize::new(8))
-                .with_send_transaction(NonZeroUsize::new(9))
+            limits(&["--max-concurrent-blockrange", "4"]).work,
+            WorkLimits::default().with_ranges(NonZeroUsize::new(4))
+        );
+        assert_eq!(
+            limits(&["--max-concurrent-blockrange", "0"]).work,
+            WorkLimits::default().with_ranges(None)
         );
 
-        let unlimited = limits(&[
-            "--max-concurrent-blockrange",
-            "0",
+        // Unconnected work classes must not be advertised as CLI flags until handlers enforce them.
+        for flag in [
             "--max-concurrent-mempool",
-            "0",
             "--max-concurrent-mempool-streams",
-            "0",
             "--max-concurrent-address",
-            "0",
             "--max-concurrent-tree-state",
-            "0",
             "--max-concurrent-unary-block",
-            "0",
             "--max-concurrent-send-transaction",
-            "0",
-        ]);
-        assert_eq!(
-            unlimited.work,
-            WorkLimits::default()
-                .with_ranges(None)
-                .with_mempool(None)
-                .with_mempool_streams(None)
-                .with_address(None)
-                .with_tree_state(None)
-                .with_unary_block(None)
-                .with_send_transaction(None)
-        );
+        ] {
+            assert!(
+                Cli::try_parse_from(["ztreamerd", flag, "4"]).is_err(),
+                "{flag} should not be exposed before its handler enforces it"
+            );
+        }
     }
 
     #[test]
