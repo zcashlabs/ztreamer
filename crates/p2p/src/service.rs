@@ -375,7 +375,7 @@ mod tests {
     };
     use ztreamer_index::index::IndexState;
 
-    use ztreamer_service::test_utils::EphemeralService;
+    use ztreamer_service::test_utils::{CountingMempool, EphemeralService};
 
     #[tokio::test]
     async fn forwards_streaming_compact_ranges() {
@@ -464,6 +464,28 @@ mod tests {
         let missing = spans.iter().find(|span| span["rpc.method"] == "GetBlock").unwrap();
         assert_ne!(missing["rpc.grpc.status_code"], 0);
         assert_eq!(missing["otel.status_code"], "ERROR");
+    }
+
+    #[tokio::test]
+    async fn p2p_transaction_misses_reuse_shared_mempool_snapshot() {
+        let backend = CountingMempool::new(Vec::new());
+        let ctx = EphemeralService::with_backend(&[], None, backend.clone()).await;
+        let service = P2pCompactService::new(ctx.service);
+        let (send, mut recv) = framed_channel(16);
+
+        // First miss warms the shared mempool snapshot once; subsequent misses trigger zero calls.
+        for byte in 0..10u8 {
+            let request = proto::TxFilter { hash: vec![byte; 32], ..Default::default() };
+            service
+                .dispatch(Message::GetTransactionRequest, &request.encode_to_vec(), &send)
+                .await
+                .unwrap();
+            let frame = recv.recv().await.unwrap();
+            assert_eq!(frame.message_type, u16::from(Message::ErrorResponse));
+            let status = P2pStatus::decode(frame.payload.as_slice()).unwrap();
+            assert_eq!(status.code, tonic::Code::NotFound as i32);
+        }
+        assert_eq!(backend.calls(), 1);
     }
 
     fn record(height: u32, hash: block::Hash, previous_hash: block::Hash) -> CompactBlockRecord {
