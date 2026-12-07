@@ -406,11 +406,69 @@ async fn refresh_error_fails_active_streams_and_recovers() {
     assert!(stream2.next().await.is_none());
     assert_eq!(backend.calls(), 2);
 
-    // Once the backend recovers, a new stream succeeds immediately.
+    // Within the error cooldown window, a new caller receives the cached error without hitting the
+    // backend again. Once the cooldown expires, the service retries and recovers.
     backend.set(vec![tx1]);
+    assert_eq!(service.mempool_stream().await.err().unwrap().code(), tonic::Code::Unavailable);
+    assert_eq!(backend.calls(), 2);
+
+    tokio::time::advance(MEMPOOL_REFRESH_INTERVAL).await;
     let mut stream3 = service.mempool_stream().await.unwrap();
     assert!(stream3.next().await.unwrap().is_ok());
     assert_eq!(backend.calls(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_error_is_cached_for_refresh_interval() {
+    let tx1 = sapling_tx();
+    let backend = CountingMempool::new(Vec::new());
+    backend.fail("backend down");
+    let (service, _snapshots, _dir) = counting_service(backend.clone());
+
+    // First failing point lookup triggers one backend call and caches the error.
+    let err = service.mempool_tx(proto::GetMempoolTxRequest::default()).await.err().unwrap();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert_eq!(backend.calls(), 1);
+
+    // Sequential point lookups and stream opens within the refresh interval reuse the cached error
+    // without driving additional backend calls.
+    for _ in 0..10 {
+        assert_eq!(
+            service.mempool_tx(proto::GetMempoolTxRequest::default()).await.err().unwrap().code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            service
+                .transaction(proto::TxFilter { hash: vec![0xab; 32], ..Default::default() })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(service.mempool_stream().await.err().unwrap().code(), tonic::Code::Unavailable);
+    }
+    assert_eq!(backend.calls(), 1);
+
+    // Still cached just before the interval elapses.
+    tokio::time::advance(MEMPOOL_REFRESH_INTERVAL - Duration::from_millis(1)).await;
+    assert_eq!(
+        service.mempool_tx(proto::GetMempoolTxRequest::default()).await.err().unwrap().code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(backend.calls(), 1);
+
+    // Once the cooldown elapses, the next call retries the backend and succeeds when healthy.
+    backend.set(vec![tx1]);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let items: Vec<_> = service
+        .mempool_tx(proto::GetMempoolTxRequest::default())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(backend.calls(), 2);
 }
 
 #[test]

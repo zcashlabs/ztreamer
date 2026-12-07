@@ -70,20 +70,18 @@ impl MempoolCache {
         }
     }
 
-    /// Returns a fresh snapshot for `visible_tip`, reusing the cached one when fresh or joining a
-    /// single-flight refresh otherwise.
+    /// Returns a fresh snapshot for `visible_tip`, reusing the cached snapshot or recent refresh
+    /// error when fresh, or joining a single-flight refresh otherwise.
     pub(crate) async fn snapshot(
         self: &Arc<Self>,
         visible_tip: Option<BlockId>,
     ) -> Result<Arc<MempoolSnapshot>, Status> {
         let (mut rx, target_gen, spawn) = {
             let mut state = self.lock_state();
-            if let Some(snapshot) = state
-                .latest
-                .as_ref()
-                .filter(|snapshot| snapshot.is_fresh(visible_tip, self.snapshot_ttl))
-            {
-                return Ok(Arc::clone(snapshot));
+            if let Some(cached) = state.latest.as_ref().and_then(|cached| {
+                cached.fresh_for(visible_tip, self.snapshot_ttl, self.refresh_interval)
+            }) {
+                return cached;
             }
             state.visible_tip = visible_tip;
             if state.in_flight_tip != Some(visible_tip) {
@@ -110,14 +108,16 @@ impl MempoolCache {
     ) -> Result<(Arc<MempoolSnapshot>, MempoolSubscription), Status> {
         let (mut subscription, initial, target_gen, spawn) = {
             let mut state = self.lock_state();
+            let initial = match state.latest.as_ref().and_then(|cached| {
+                cached.fresh_for(visible_tip, self.snapshot_ttl, self.refresh_interval)
+            }) {
+                Some(Err(status)) => return Err(status),
+                Some(Ok(snapshot)) => Some(snapshot),
+                None => None,
+            };
             state.visible_tip = visible_tip;
             state.stream_subscribers += 1;
             let rx = self.updates.subscribe();
-            let initial = state
-                .latest
-                .as_ref()
-                .filter(|snapshot| snapshot.is_fresh(visible_tip, self.snapshot_ttl))
-                .cloned();
             let target_gen = state.generation;
             if initial.is_none() && state.in_flight_tip != Some(visible_tip) {
                 state.refresh_requested = true;
@@ -310,12 +310,17 @@ impl MempoolDriver {
                     transactions,
                     by_txid,
                 });
-                state.latest = Some(Arc::clone(&snapshot));
+                state.latest = Some(CachedOutcome::Snapshot(Arc::clone(&snapshot)));
                 MempoolUpdate::Snapshot(snapshot)
             }
             Err(status) => {
-                state.latest = None;
-                MempoolUpdate::Error(RefreshError::from_status(generation, status))
+                let error = RefreshError::from_status(generation, status);
+                state.latest = Some(CachedOutcome::Error(CachedError {
+                    visible_tip,
+                    failed_at: now,
+                    error: error.clone(),
+                }));
+                MempoolUpdate::Error(error)
             }
         };
         self.cache.updates.send_replace(update);
@@ -324,7 +329,7 @@ impl MempoolDriver {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    latest: Option<Arc<MempoolSnapshot>>,
+    latest: Option<CachedOutcome>,
     stream_subscribers: usize,
     driver_running: bool,
     refresh_requested: bool,
@@ -332,6 +337,44 @@ struct CacheState {
     generation: u64,
     visible_tip: Option<BlockId>,
     last_attempt: Option<Instant>,
+}
+
+#[derive(Debug)]
+enum CachedOutcome {
+    Snapshot(Arc<MempoolSnapshot>),
+    Error(CachedError),
+}
+
+impl CachedOutcome {
+    fn fresh_for(
+        &self,
+        visible_tip: Option<BlockId>,
+        snapshot_ttl: Duration,
+        error_ttl: Duration,
+    ) -> Option<Result<Arc<MempoolSnapshot>, Status>> {
+        match self {
+            Self::Snapshot(snapshot) if snapshot.is_fresh(visible_tip, snapshot_ttl) => {
+                Some(Ok(Arc::clone(snapshot)))
+            }
+            Self::Error(cached) if cached.is_fresh(visible_tip, error_ttl) => {
+                Some(Err(cached.error.to_status()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedError {
+    visible_tip: Option<BlockId>,
+    failed_at: Instant,
+    error: RefreshError,
+}
+
+impl CachedError {
+    fn is_fresh(&self, visible_tip: Option<BlockId>, ttl: Duration) -> bool {
+        self.visible_tip == visible_tip && self.failed_at.elapsed() < ttl
+    }
 }
 
 enum DriverAction {
