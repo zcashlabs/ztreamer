@@ -10,6 +10,7 @@ use std::{
 
 use ed25519_zebra::VerificationKey;
 use eyre::{Result, WrapErr, eyre};
+use http::StatusCode;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -24,7 +25,7 @@ use zakura_rpc::client::GetBlockchainInfoResponse;
 use ztreamer_index::index::range_meta::NodeId;
 use ztreamer_remote::{
     Auth, NodeChain, NodeUrl, RemoteBackend, RemoteHeadSource, RemoteTailSource, RpcClient,
-    RpcCode, ZakuraClient,
+    RpcCode, RpcError, ZakuraClient,
 };
 use ztreamer_service::{CompactService, NodeVersion};
 
@@ -145,14 +146,17 @@ impl RemoteNode {
         NodeId { url: self.client.rpc().url().to_string(), version: String::new() }
     }
 
-    /// `getblockchaininfo`, sent again after [`READY_POLL_INTERVAL`] while the node is out of
-    /// reach or answers [`RpcCode::IN_WARMUP`]. It logs the first wait of each kind at `info` or
-    /// `warn`, and the waits after it at `debug`. Breaks on shutdown.
+    /// `getblockchaininfo`, sent again after [`READY_POLL_INTERVAL`] while the node fails with a
+    /// retryable error ([`RpcError::is_retryable`]), including [`RpcCode::IN_WARMUP`], unreachable
+    /// connections, stalls, closed connections, read errors, and transient HTTP statuses. It logs
+    /// warm-up at `info` and other retryable failures at `warn` when the wait state changes, and
+    /// at `debug` while the state stays the same. Non-retryable errors return immediately. Breaks
+    /// on shutdown.
     async fn blockchain_info_when_up(
         &self,
         shutdown: &CancellationToken,
     ) -> Result<ControlFlow<(), GetBlockchainInfoResponse>> {
-        let (mut logged_warm_up, mut logged_unsent) = (false, false);
+        let mut last_wait = None;
         loop {
             let Some(result) =
                 shutdown.run_until_cancelled(self.client.get_blockchain_info()).await
@@ -160,24 +164,13 @@ impl RemoteNode {
                 return Ok(ControlFlow::Break(()));
             };
             match result {
-                Err(error) if error.rpc_code() == Some(RpcCode::IN_WARMUP) => {
-                    if std::mem::replace(&mut logged_warm_up, true) {
-                        debug!(%error, "remote zakura is still in warm-up");
-                    } else {
-                        info!(%error, "waiting for remote zakura to end its warm-up");
-                    }
-                }
-                Err(error) if error.is_unsent() => {
-                    if std::mem::replace(&mut logged_unsent, true) {
-                        debug!(%error, "remote zakura still refuses connections");
-                    } else {
-                        warn!(%error, "waiting for remote zakura to accept connections");
-                    }
-                }
-                result => {
-                    return result
-                        .map(ControlFlow::Continue)
-                        .wrap_err("read the chain of the remote zakura node");
+                Ok(info) => return Ok(ControlFlow::Continue(info)),
+                Err(error) => {
+                    let Some(wait) = WaitState::from_error(&error) else {
+                        return Err(error).wrap_err("read the chain of the remote zakura node");
+                    };
+                    let changed = last_wait.replace(wait) != Some(wait);
+                    wait.log(&error, changed);
                 }
             }
             if shutdown.run_until_cancelled(tokio::time::sleep(READY_POLL_INTERVAL)).await.is_none()
@@ -191,7 +184,8 @@ impl RemoteNode {
 impl Node for RemoteNode {
     type Components = RemoteComponents;
 
-    /// Reads the network from the node. It waits while the node is out of reach or in warm-up.
+    /// Reads the network from the node. It waits while the node is out of reach, in warm-up, or
+    /// failing transiently.
     async fn network(&mut self, shutdown: &CancellationToken) -> Result<ControlFlow<(), Network>> {
         let url = self.client.rpc().url();
         info!(host = url.host(), port = url.port_u16(), "using remote zakura");
@@ -323,6 +317,64 @@ impl HistoricalSource for ReplicaImport {
     async fn fill(self, stage: &StageContext<'_>) -> Result<ControlFlow<()>> {
         let Self { node, info } = self;
         node.replica.import(&node.client, node.id(), &info, stage).await
+    }
+}
+
+/// Why [`RemoteNode::blockchain_info_when_up`] is waiting for the remote node.
+///
+/// The loop logs at `info` or `warn` when the wait state changes, and at `debug` while it stays
+/// the same, so a node that is down or warming up for a long time does not flood the logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitState {
+    /// The node answered [`RpcCode::IN_WARMUP`].
+    WarmUp,
+    /// The request did not reach the node: connect, DNS, or TLS handshake failed.
+    Unreachable,
+    /// The node accepted the connection and closed it without a response.
+    ConnectionClosed,
+    /// The request timed out before a response arrived.
+    Timeout,
+    /// The node or a proxy answered with a retryable HTTP status.
+    Http(StatusCode),
+    /// A transport error after the connection was established, such as a read reset.
+    Transport,
+    /// Another retryable error classified by [`RpcError::is_retryable`].
+    Other,
+}
+
+impl WaitState {
+    /// Classifies a retryable `error` into its wait state, or returns `None` for a non-retryable
+    /// error that must fail fast.
+    fn from_error(error: &RpcError) -> Option<Self> {
+        if !error.is_retryable() {
+            return None;
+        }
+        Some(match error {
+            RpcError::Rpc { code: RpcCode::IN_WARMUP, .. } => Self::WarmUp,
+            _ if error.is_unsent() => Self::Unreachable,
+            RpcError::ConnectionClosed { .. } => Self::ConnectionClosed,
+            RpcError::Timeout { .. } => Self::Timeout,
+            RpcError::Http { status, .. } => Self::Http(*status),
+            RpcError::Transport { .. } => Self::Transport,
+            _ => Self::Other,
+        })
+    }
+
+    /// Logs the wait state: `info` for warm-up and `warn` for retryable failures when the state
+    /// changes, and `debug` while the state stays the same.
+    fn log(self, error: &RpcError, changed: bool) {
+        match (self, changed) {
+            (Self::WarmUp, true) => info!(%error, "waiting for remote zakura to end its warm-up"),
+            (Self::WarmUp, false) => debug!(%error, "remote zakura is still in warm-up"),
+            (Self::Unreachable, true) => {
+                warn!(%error, "waiting for remote zakura to accept connections");
+            }
+            (Self::Unreachable, false) => {
+                debug!(%error, "remote zakura still refuses connections");
+            }
+            (_, true) => warn!(%error, "remote zakura call failed transiently; retrying"),
+            (_, false) => debug!(%error, "remote zakura call still failing transiently"),
+        }
     }
 }
 
