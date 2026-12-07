@@ -184,11 +184,19 @@ impl Slots {
     fn should_warn(&self) -> bool {
         let now = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
         let interval = u64::try_from(REJECTION_WARN_INTERVAL.as_millis()).unwrap_or(u64::MAX);
-        self.last_warn_ms
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-                (last == NEVER_WARNED || now.saturating_sub(last) >= interval).then_some(now)
-            })
-            .is_ok()
+        let mut last = self.last_warn_ms.load(Ordering::Relaxed);
+        while last == NEVER_WARNED || now.saturating_sub(last) >= interval {
+            match self.last_warn_ms.compare_exchange_weak(
+                last,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => last = observed,
+            }
+        }
+        false
     }
 }
 
