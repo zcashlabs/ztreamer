@@ -464,3 +464,62 @@ fn load_range_handles_inconsistent_metadata_length_and_missing_blob() {
     assert_eq!(missing.blob_reads(), 1);
     assert_eq!(permits.available_permits(), MAX_RANGE_STREAMS);
 }
+
+#[tokio::test]
+async fn get_range_bounds_concurrent_blocking_reads() {
+    let fixture = Fixture::new();
+    let mut held_reads = Vec::new();
+    for _ in 0..MAX_RANGE_READS {
+        held_reads.push(Arc::clone(&fixture.service.range_reads).try_acquire_owned().unwrap());
+    }
+    assert_eq!(fixture.service.range_reads.available_permits(), 0);
+
+    // Every aligned request fails fast with ResourceExhausted without spawning or taking a stream
+    // permit.
+    for start in [0, 3_000, 4_000, 5_000] {
+        let err = fixture
+            .service
+            .get_range(Request::new(GetRangeRequest { start_height: start, offset: 0 }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), Code::ResourceExhausted, "start={start}");
+    }
+    assert_eq!(fixture.service.range_streams.available_permits(), MAX_RANGE_STREAMS);
+
+    // Unaligned starts are rejected before checking the read semaphore.
+    let err = fixture
+        .service
+        .get_range(Request::new(GetRangeRequest { start_height: 1_001, offset: 0 }))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Code::NotFound);
+
+    // Releasing one read slot lets a valid stream open and immediately releases the read slot
+    // once the blocking read completes, even while the response stream stays open.
+    drop(held_reads.pop());
+    let stream = fixture
+        .service
+        .get_range(Request::new(GetRangeRequest { start_height: 0, offset: 0 }))
+        .await
+        .unwrap();
+    assert_eq!(fixture.service.range_reads.available_permits(), 1);
+    assert_eq!(fixture.service.range_streams.available_permits(), MAX_RANGE_STREAMS - 1);
+
+    // A rejected request also releases its read slot and leaves stream permits untouched.
+    let err = fixture
+        .service
+        .get_range(Request::new(GetRangeRequest { start_height: 4_000, offset: 0 }))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(fixture.service.range_reads.available_permits(), 1);
+    assert_eq!(fixture.service.range_streams.available_permits(), MAX_RANGE_STREAMS - 1);
+
+    drop(stream);
+    drop(held_reads);
+    assert_eq!(fixture.service.range_reads.available_permits(), MAX_RANGE_READS);
+    assert_eq!(fixture.service.range_streams.available_permits(), MAX_RANGE_STREAMS);
+}

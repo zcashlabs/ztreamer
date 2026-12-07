@@ -9,8 +9,9 @@
 //! again. `GetRange` reads the `range_meta` row and the blob in one LMDB snapshot, so the row that
 //! it checks is the row of the blob that it sends. It checks the start height, the row's
 //! verification state, and the offset against the row's `blob_len` before taking a stream permit
-//! or reading the blob. Each LMDB read runs on a blocking thread. At most [`MAX_RANGE_STREAMS`]
-//! `GetRange` streams run at a time, because each one holds its blob in memory.
+//! or reading the blob. Each LMDB read runs on a blocking thread; concurrent `GetRange` reads are
+//! bounded to protect the shared blocking pool. At most [`MAX_RANGE_STREAMS`] `GetRange` streams
+//! run at a time, because each one holds its blob in memory.
 
 use std::{cmp::Ordering, sync::Arc};
 
@@ -38,6 +39,10 @@ pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 /// The number of `GetRange` streams that can run at a time. A request above it fails with
 /// `RESOURCE_EXHAUSTED`.
 pub const MAX_RANGE_STREAMS: usize = 4;
+/// The number of `GetRange` index reads that can run on the blocking pool at a time. Bounding
+/// reads separately keeps invalid requests from consuming stream permits or saturating shared
+/// blocking workers.
+const MAX_RANGE_READS: usize = 8;
 
 /// The snapshot reads that `GetRange` uses.
 ///
@@ -68,6 +73,7 @@ pub struct ReplicatorService {
     snapshots: watch::Receiver<ServingSnapshot>,
     network: Network,
     range_streams: Arc<Semaphore>,
+    range_reads: Arc<Semaphore>,
 }
 
 impl ReplicatorService {
@@ -83,6 +89,7 @@ impl ReplicatorService {
             snapshots,
             network: network.clone(),
             range_streams: Arc::new(Semaphore::new(MAX_RANGE_STREAMS)),
+            range_reads: Arc::new(Semaphore::new(MAX_RANGE_READS)),
         }
     }
 
@@ -157,9 +164,15 @@ impl Replicator for ReplicatorService {
         if !start.is_multiple_of(RANGE_SIZE) {
             return Err(not_found(start));
         }
+        // Bound concurrent blocking reads before spawning, and hold the permit inside the
+        // blocking task so a cancelled RPC cannot release it while the worker is still running.
+        let read_permit = Arc::clone(&self.range_reads).try_acquire_owned().map_err(|_| {
+            Status::resource_exhausted(format!("{MAX_RANGE_READS} range reads are running"))
+        })?;
         let range_streams = Arc::clone(&self.range_streams);
         let loaded = self
             .read(move |index| {
+                let _read_permit = read_permit;
                 load_range(&index.snapshot(generation)?, start, offset, &range_streams)
             })
             .await?;
