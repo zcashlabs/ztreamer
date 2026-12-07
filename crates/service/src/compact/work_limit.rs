@@ -4,9 +4,19 @@
 //! clones of a service. A request waits up to [`WORK_ADMISSION_TIMEOUT`] for a slot in its class,
 //! then fails with `UNAVAILABLE`.
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    time::Instant,
+};
 use tonic::Status;
 use tracing::{Instrument as _, Span, field::Empty};
 
@@ -18,11 +28,16 @@ use crate::metrics::WorkLimitMetrics;
 /// `--max-concurrent-blockrange` to 200.
 pub const DEFAULT_MAX_CONCURRENT_RANGES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
-/// The default number of mempool requests (`GetMempoolStream` and `GetMempoolTx`) that run at a
-/// time. Mempool streams stay open until the next block while compact mempool queries fetch and
-/// convert the current mempool snapshot; 32 leaves headroom for active wallets while capping
-/// concurrent producer tasks and backend mempool reads.
+/// The default number of `GetMempoolTx` requests that run at a time. Each one-shot request
+/// fetches and compacts the current mempool snapshot; 32 leaves headroom for bursty wallet polls
+/// while capping concurrent blocking conversions and backend reads.
 pub const DEFAULT_MAX_CONCURRENT_MEMPOOL: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
+/// The default number of `GetMempoolStream` streams that run at a time. A mempool stream stays
+/// open until the next block (~75 s on mainnet). Once streams subscribe to a shared backend
+/// snapshot (`watch` channel), each extra stream costs roughly one subscriber, so 1024 leaves
+/// headroom for public servers while still bounding per-stream task and memory count.
+pub const DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// The default number of transparent-address requests (history, UTXOs, and balances) that run at a
 /// time. These queries hit the node's transparent address index and can hold a streaming producer
@@ -54,6 +69,13 @@ pub const WORK_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`WORK_ADMISSION_TIMEOUT`].
 pub const RANGE_ADMISSION_TIMEOUT: Duration = WORK_ADMISSION_TIMEOUT;
 
+/// Minimum interval between `warn!` logs for admission timeouts of one work class, so a request
+/// flood does not flood the logs while the rejection counter tracks every refusal.
+const REJECTION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Sentinel value in [`Slots::last_warn_ms`] indicating no timeout warning has been logged yet.
+const NEVER_WARNED: u64 = u64::MAX;
+
 /// The slots of one work class, shared by the clones of a service. With no limit, each request
 /// runs at once.
 #[derive(Clone, Debug)]
@@ -66,8 +88,7 @@ pub(crate) struct WorkLimit {
 impl WorkLimit {
     /// At most `limit` concurrent requests of `class`, or no limit for `None`.
     pub(crate) fn new(class: WorkClass, limit: Option<NonZeroUsize>) -> Self {
-        let slots =
-            limit.map(|limit| Slots { semaphore: Arc::new(Semaphore::new(limit.get())), limit });
+        let slots = limit.map(Slots::new);
         let metrics = WorkLimitMetrics::new(class.label());
         Self { class, slots, metrics }
     }
@@ -108,14 +129,22 @@ impl WorkLimit {
                     Span::current().record("otel.status_code", "ERROR");
                     Span::current().record("otel.status_description", "admission timeout");
                     self.metrics.rejected();
-                    tracing::warn!(
-                        work_class = self.class.label(),
-                        limit = slots.limit.get(),
-                        "work admission timed out; rejecting request"
-                    );
+                    if slots.should_warn() {
+                        tracing::warn!(
+                            work_class = self.class.label(),
+                            limit = slots.limit.get(),
+                            "work admission saturated; rejecting requests"
+                        );
+                    } else {
+                        tracing::debug!(
+                            work_class = self.class.label(),
+                            limit = slots.limit.get(),
+                            "work admission timed out; rejecting request"
+                        );
+                    }
                     Err(Status::unavailable(format!(
                         "too many concurrent {} requests; retry shortly",
-                        self.class.name()
+                        self.class.display_name()
                     )))
                 }
             }
@@ -127,15 +156,40 @@ impl WorkLimit {
     fn reject_closed(&self) -> Status {
         self.metrics.rejected();
         tracing::warn!(work_class = self.class.label(), "work admission pool is closed");
-        Status::unavailable(format!("{} request pool is closed", self.class.name()))
+        Status::unavailable(format!("{} request pool is closed", self.class.display_name()))
     }
 }
 
-/// The shared semaphore and configured concurrency bound of one [`WorkLimit`].
+/// The shared semaphore, configured concurrency bound, and warning rate limiter of one
+/// [`WorkLimit`].
 #[derive(Clone, Debug)]
 struct Slots {
     semaphore: Arc<Semaphore>,
     limit: NonZeroUsize,
+    origin: Instant,
+    last_warn_ms: Arc<AtomicU64>,
+}
+
+impl Slots {
+    fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(limit.get())),
+            limit,
+            origin: Instant::now(),
+            last_warn_ms: Arc::new(AtomicU64::new(NEVER_WARNED)),
+        }
+    }
+
+    /// Returns `true` at most once per [`REJECTION_WARN_INTERVAL`] across all clones.
+    fn should_warn(&self) -> bool {
+        let now = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let interval = u64::try_from(REJECTION_WARN_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        self.last_warn_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                (last == NEVER_WARNED || now.saturating_sub(last) >= interval).then_some(now)
+            })
+            .is_ok()
+    }
 }
 
 /// The work classes of [`CompactService`](super::CompactService) guarded by [`WorkLimit`].
@@ -143,8 +197,10 @@ struct Slots {
 pub(crate) enum WorkClass {
     /// `GetBlockRange` and `GetBlockRangeNullifiers` streams.
     Ranges,
-    /// `GetMempoolStream` and `GetMempoolTx` requests.
+    /// One-shot `GetMempoolTx` requests.
     Mempool,
+    /// Long-lived `GetMempoolStream` streams.
+    MempoolStream,
     /// Transparent-address history, UTXO, and balance requests.
     Address,
     /// Uncached `GetTreeState`, `GetLatestTreeState`, and `GetSubtreeRoots` work.
@@ -156,28 +212,22 @@ pub(crate) enum WorkClass {
 }
 
 impl WorkClass {
-    /// Human-readable class name used in `UNAVAILABLE` status messages.
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Ranges => "block-range",
-            Self::Mempool => "mempool",
-            Self::Address => "address",
-            Self::TreeState => "tree-state",
-            Self::UnaryBlock => "unary-block",
-            Self::SendTransaction => "send-transaction",
-        }
-    }
-
     /// Stable snake-case label used in tracing fields and Prometheus metrics.
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Ranges => "block_range",
             Self::Mempool => "mempool",
+            Self::MempoolStream => "mempool_stream",
             Self::Address => "address",
             Self::TreeState => "tree_state",
             Self::UnaryBlock => "unary_block",
             Self::SendTransaction => "send_transaction",
         }
+    }
+
+    /// Hyphenated class name used in `UNAVAILABLE` status messages (preserving `"block-range"`).
+    fn display_name(self) -> String {
+        self.label().replace('_', "-")
     }
 }
 
@@ -202,6 +252,7 @@ impl WorkClass {
 pub struct WorkLimits {
     ranges: Option<NonZeroUsize>,
     mempool: Option<NonZeroUsize>,
+    mempool_streams: Option<NonZeroUsize>,
     address: Option<NonZeroUsize>,
     tree_state: Option<NonZeroUsize>,
     unary_block: Option<NonZeroUsize>,
@@ -213,6 +264,8 @@ impl WorkLimits {
     pub const DEFAULT_RANGES: NonZeroUsize = DEFAULT_MAX_CONCURRENT_RANGES;
     /// Default limit for [`Self::mempool`].
     pub const DEFAULT_MEMPOOL: NonZeroUsize = DEFAULT_MAX_CONCURRENT_MEMPOOL;
+    /// Default limit for [`Self::mempool_streams`].
+    pub const DEFAULT_MEMPOOL_STREAMS: NonZeroUsize = DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS;
     /// Default limit for [`Self::address`].
     pub const DEFAULT_ADDRESS: NonZeroUsize = DEFAULT_MAX_CONCURRENT_ADDRESS;
     /// Default limit for [`Self::tree_state`].
@@ -229,10 +282,17 @@ impl WorkLimits {
         self
     }
 
-    /// Sets the maximum concurrent mempool requests and streams. `None` sets no limit.
+    /// Sets the maximum concurrent one-shot `GetMempoolTx` requests. `None` sets no limit.
     #[must_use]
     pub const fn with_mempool(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.mempool = limit;
+        self
+    }
+
+    /// Sets the maximum concurrent `GetMempoolStream` streams. `None` sets no limit.
+    #[must_use]
+    pub const fn with_mempool_streams(mut self, limit: Option<NonZeroUsize>) -> Self {
+        self.mempool_streams = limit;
         self
     }
 
@@ -270,9 +330,14 @@ impl WorkLimits {
         self.ranges
     }
 
-    /// Returns the mempool concurrency limit, or `None` when unlimited.
+    /// Returns the one-shot mempool concurrency limit, or `None` when unlimited.
     pub const fn mempool(self) -> Option<NonZeroUsize> {
         self.mempool
+    }
+
+    /// Returns the mempool-stream concurrency limit, or `None` when unlimited.
+    pub const fn mempool_streams(self) -> Option<NonZeroUsize> {
+        self.mempool_streams
     }
 
     /// Returns the transparent-address concurrency limit, or `None` when unlimited.
@@ -302,6 +367,7 @@ impl Default for WorkLimits {
         Self {
             ranges: Some(Self::DEFAULT_RANGES),
             mempool: Some(Self::DEFAULT_MEMPOOL),
+            mempool_streams: Some(Self::DEFAULT_MEMPOOL_STREAMS),
             address: Some(Self::DEFAULT_ADDRESS),
             tree_state: Some(Self::DEFAULT_TREE_STATE),
             unary_block: Some(Self::DEFAULT_UNARY_BLOCK),
@@ -316,6 +382,7 @@ impl Default for WorkLimits {
 pub(crate) struct WorkLimiters {
     ranges: WorkLimit,
     mempool: WorkLimit,
+    mempool_streams: WorkLimit,
     address: WorkLimit,
     tree_state: WorkLimit,
     unary_block: WorkLimit,
@@ -328,6 +395,7 @@ impl WorkLimiters {
         Self {
             ranges: WorkLimit::new(WorkClass::Ranges, limits.ranges),
             mempool: WorkLimit::new(WorkClass::Mempool, limits.mempool),
+            mempool_streams: WorkLimit::new(WorkClass::MempoolStream, limits.mempool_streams),
             address: WorkLimit::new(WorkClass::Address, limits.address),
             tree_state: WorkLimit::new(WorkClass::TreeState, limits.tree_state),
             unary_block: WorkLimit::new(WorkClass::UnaryBlock, limits.unary_block),
@@ -340,6 +408,7 @@ impl WorkLimiters {
         match class {
             WorkClass::Ranges => &self.ranges,
             WorkClass::Mempool => &self.mempool,
+            WorkClass::MempoolStream => &self.mempool_streams,
             WorkClass::Address => &self.address,
             WorkClass::TreeState => &self.tree_state,
             WorkClass::UnaryBlock => &self.unary_block,
@@ -369,9 +438,10 @@ mod tests {
     use super::*;
     use crate::test_utils::EphemeralService;
 
-    const ALL_CLASSES: [WorkClass; 6] = [
+    const ALL_CLASSES: [WorkClass; 7] = [
         WorkClass::Ranges,
         WorkClass::Mempool,
+        WorkClass::MempoolStream,
         WorkClass::Address,
         WorkClass::TreeState,
         WorkClass::UnaryBlock,
@@ -417,7 +487,7 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Unavailable);
             assert_eq!(
                 error.message(),
-                format!("too many concurrent {} requests; retry shortly", class.name())
+                format!("too many concurrent {} requests; retry shortly", class.display_name())
             );
         }
     }
@@ -435,6 +505,7 @@ mod tests {
         let limits = WorkLimits::default()
             .with_ranges(NonZeroUsize::new(1))
             .with_mempool(NonZeroUsize::new(2))
+            .with_mempool_streams(NonZeroUsize::new(1))
             .with_address(NonZeroUsize::new(1))
             .with_tree_state(NonZeroUsize::new(1))
             .with_unary_block(NonZeroUsize::new(2))
@@ -447,10 +518,15 @@ mod tests {
         let _address_held = service.work_limit(WorkClass::Address).admit().await.unwrap();
         let _mempool_a = service.work_limit(WorkClass::Mempool).admit().await.unwrap();
         let _mempool_b = clone.work_limit(WorkClass::Mempool).admit().await.unwrap();
+        let _stream_held = service.work_limit(WorkClass::MempoolStream).admit().await.unwrap();
         let _tree_held = service.work_limit(WorkClass::TreeState).admit().await.unwrap();
         let _block_a = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
         let _block_b = clone.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
         assert!(service.work_limit(WorkClass::SendTransaction).admit().await.unwrap().is_none());
+
+        let error = clone.work_limit(WorkClass::MempoolStream).admit().await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("mempool-stream"), "{}", error.message());
 
         let error = clone.work_limit(WorkClass::Address).admit().await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
@@ -462,36 +538,58 @@ mod tests {
     }
 
     #[test]
-    fn rejection_records_metric_and_error_span() {
+    fn rejection_records_metric_error_span_and_rate_limits_warnings() {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
-        let limiter = metrics::with_local_recorder(&recorder, || {
-            WorkLimit::new(WorkClass::SendTransaction, NonZeroUsize::new(1))
-        });
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
             .build()
             .unwrap();
-        let (error, lines) = capture_spans(|| {
+        let ((), lines) = capture_spans(|| {
             runtime.block_on(
                 async {
+                    let limiter = metrics::with_local_recorder(&recorder, || {
+                        WorkLimit::new(WorkClass::SendTransaction, NonZeroUsize::new(1))
+                    });
+                    let clone = limiter.clone();
                     let _held = limiter.admit().await.unwrap();
-                    limiter.admit().await.unwrap_err()
+
+                    // First timeout logs a warning; second within the interval demotes to debug.
+                    assert_eq!(limiter.admit().await.unwrap_err().code(), tonic::Code::Unavailable);
+                    assert_eq!(clone.admit().await.unwrap_err().code(), tonic::Code::Unavailable);
+
+                    // Once the warning interval elapses, the next timeout warns again.
+                    tokio::time::advance(REJECTION_WARN_INTERVAL).await;
+                    assert_eq!(clone.admit().await.unwrap_err().code(), tonic::Code::Unavailable);
                 }
                 .instrument(tracing::info_span!("test.work_admit_reject")),
-            )
+            );
         });
 
-        assert_eq!(error.code(), tonic::Code::Unavailable);
         let spans: Vec<_> =
             closed_spans_under(&lines, "work.admit", "test.work_admit_reject").collect();
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0]["work_class"], "send_transaction");
-        assert_eq!(spans[0]["limit"], 1);
-        assert_eq!(spans[0]["otel.status_code"], "ERROR");
-        assert_eq!(spans[0]["otel.status_description"], "admission timeout");
+        assert_eq!(spans.len(), 3);
+        for span in &spans {
+            assert_eq!(span["work_class"], "send_transaction");
+            assert_eq!(span["limit"], 1);
+            assert_eq!(span["otel.status_code"], "ERROR");
+            assert_eq!(span["otel.status_description"], "admission timeout");
+        }
+
+        let under_test = |msg: &str| {
+            lines
+                .iter()
+                .filter(|line| line["fields"]["message"] == msg)
+                .filter(|line| {
+                    line["spans"]
+                        .as_array()
+                        .is_some_and(|s| s.iter().any(|s| s["name"] == "test.work_admit_reject"))
+                })
+                .count()
+        };
+        assert_eq!(under_test("work admission saturated; rejecting requests"), 2);
+        assert_eq!(under_test("work admission timed out; rejecting request"), 1);
 
         let rejected = snapshotter
             .snapshot()
@@ -502,6 +600,6 @@ mod tests {
         let label = rejected.0.key().labels().next().unwrap();
         assert_eq!(label.key(), "class");
         assert_eq!(label.value(), "send_transaction");
-        assert_eq!(rejected.3, DebugValue::Counter(1));
+        assert_eq!(rejected.3, DebugValue::Counter(3));
     }
 }

@@ -116,11 +116,15 @@ struct DaemonArgs {
     #[arg(long, default_value_t = WorkLimits::DEFAULT_RANGES.get())]
     max_concurrent_blockrange: usize,
 
-    /// Maximum mempool requests (GetMempoolStream and GetMempoolTx) served at a time, over all
-    /// connections. A request waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no
-    /// limit.
+    /// Maximum one-shot GetMempoolTx requests served at a time, over all connections. A request
+    /// waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no limit.
     #[arg(long, default_value_t = WorkLimits::DEFAULT_MEMPOOL.get())]
     max_concurrent_mempool: usize,
+
+    /// Maximum GetMempoolStream streams served at a time, over all connections. A request waits up
+    /// to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no limit.
+    #[arg(long, default_value_t = WorkLimits::DEFAULT_MEMPOOL_STREAMS.get())]
+    max_concurrent_mempool_streams: usize,
 
     /// Maximum transparent-address requests (history, UTXOs, and balances) served at a time, over
     /// all connections. A request waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets
@@ -246,6 +250,7 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
                 work: WorkLimits::default()
                     .with_ranges(NonZeroUsize::new(args.max_concurrent_blockrange))
                     .with_mempool(NonZeroUsize::new(args.max_concurrent_mempool))
+                    .with_mempool_streams(NonZeroUsize::new(args.max_concurrent_mempool_streams))
                     .with_address(NonZeroUsize::new(args.max_concurrent_address))
                     .with_tree_state(NonZeroUsize::new(args.max_concurrent_tree_state))
                     .with_unary_block(NonZeroUsize::new(args.max_concurrent_unary_block))
@@ -422,6 +427,8 @@ mod tests {
             "4",
             "--max-concurrent-mempool",
             "5",
+            "--max-concurrent-mempool-streams",
+            "10",
             "--max-concurrent-address",
             "6",
             "--max-concurrent-tree-state",
@@ -436,6 +443,7 @@ mod tests {
             WorkLimits::default()
                 .with_ranges(NonZeroUsize::new(4))
                 .with_mempool(NonZeroUsize::new(5))
+                .with_mempool_streams(NonZeroUsize::new(10))
                 .with_address(NonZeroUsize::new(6))
                 .with_tree_state(NonZeroUsize::new(7))
                 .with_unary_block(NonZeroUsize::new(8))
@@ -446,6 +454,8 @@ mod tests {
             "--max-concurrent-blockrange",
             "0",
             "--max-concurrent-mempool",
+            "0",
+            "--max-concurrent-mempool-streams",
             "0",
             "--max-concurrent-address",
             "0",
@@ -461,6 +471,7 @@ mod tests {
             WorkLimits::default()
                 .with_ranges(None)
                 .with_mempool(None)
+                .with_mempool_streams(None)
                 .with_address(None)
                 .with_tree_state(None)
                 .with_unary_block(None)
