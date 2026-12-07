@@ -222,29 +222,101 @@ pub enum FetchError {
         MAX_WAIT_WITHOUT_BYTES.as_secs()
     )]
     Stalled,
+    /// A range stream ended before all bytes of the blob arrived.
+    #[error("range {start_height} stream ended after {received} of {expected} bytes")]
+    EarlyEof {
+        /// The first height of the range.
+        start_height: u32,
+        /// The bytes received before the stream ended.
+        received: u64,
+        /// The blob length in the manifest entry.
+        expected: u64,
+    },
 }
 
 impl FetchError {
-    /// Returns `true` for an error of the transfer, which a new request can avoid.
+    /// Classifies this error for retry, resume, and out-of-reach handling.
+    ///
+    /// Every variant is matched explicitly so that any new [`FetchError`] variant must be placed
+    /// into [`FetchErrorKind::Retryable`], [`FetchErrorKind::OutOfReach`], or
+    /// [`FetchErrorKind::Terminal`].
+    pub fn kind(&self) -> FetchErrorKind {
+        match self {
+            Self::Http { .. } | Self::Body(_) | Self::Connect(_) | Self::EarlyEof { .. } => {
+                FetchErrorKind::Retryable
+            }
+            Self::Grpc(status) => {
+                if Self::is_permanent_grpc_code(status.code()) {
+                    FetchErrorKind::OutOfReach
+                } else {
+                    FetchErrorKind::Retryable
+                }
+            }
+            Self::Stalled => FetchErrorKind::OutOfReach,
+            Self::Url(_)
+            | Self::Status { .. }
+            | Self::Tls(_)
+            | Self::Latest(_)
+            | Self::LatestHeight { .. }
+            | Self::Utf8(_)
+            | Self::Manifest(_)
+            | Self::Wire(_)
+            | Self::Version(_)
+            | Self::Signature { .. }
+            | Self::Digest { .. } => FetchErrorKind::Terminal,
+        }
+    }
+
+    /// Returns `true` for a transient transport or stream error that a new request can recover
+    /// from.
     ///
     /// A gRPC status that tells that the peer does not have the range or refuses the request is
     /// not one: a new request gets the same answer.
-    fn is_transfer(&self) -> bool {
-        match self {
-            Self::Http { .. } | Self::Body(_) => true,
-            Self::Grpc(status) => !matches!(
-                status.code(),
-                Code::NotFound
-                    | Code::OutOfRange
-                    | Code::InvalidArgument
-                    | Code::FailedPrecondition
-                    | Code::PermissionDenied
-                    | Code::Unauthenticated
-                    | Code::Unimplemented
-            ),
-            _ => false,
-        }
+    pub fn is_retryable(&self) -> bool {
+        self.kind() == FetchErrorKind::Retryable
     }
+
+    /// Returns `true` when the source is out of reach: a retryable transport or stream failure,
+    /// [`Self::Stalled`], or a gRPC refusal from a peer.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(self.kind(), FetchErrorKind::Retryable | FetchErrorKind::OutOfReach)
+    }
+
+    /// Returns `true` for a gRPC status that a new request cannot recover from.
+    const fn is_permanent_grpc_code(code: Code) -> bool {
+        matches!(
+            code,
+            Code::NotFound
+                | Code::OutOfRange
+                | Code::InvalidArgument
+                | Code::FailedPrecondition
+                | Code::PermissionDenied
+                | Code::Unauthenticated
+                | Code::Unimplemented
+        )
+    }
+}
+
+/// How a [`FetchError`] behaves under the retry, resume, and out-of-reach policies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FetchErrorKind {
+    /// A transient transport or stream error that a new request can recover from.
+    ///
+    /// Retried during fresh startup (connect and manifest fetch) and resumed during blob
+    /// transfers. Also counts as out of reach when an index already has a sealed tip.
+    Retryable,
+    /// The source stalled ([`FetchError::Stalled`]) or refused a gRPC request (e.g. `NotFound`
+    /// or `Unimplemented`).
+    ///
+    /// Not retried or resumed because a new request will not recover, but still counts as out
+    /// of reach so a replica with an existing sealed tip can skip the import and continue from
+    /// its node.
+    OutOfReach,
+    /// A permanent error: bad URL, HTTP error status, TLS setup error, invalid manifest, bad
+    /// signature, or mismatched blob length or digest.
+    ///
+    /// Never retried and never skipped as out of reach.
+    Terminal,
 }
 
 /// Reads complete blobs from a source, and checks the length and the digest of each blob.
@@ -307,7 +379,7 @@ impl Fetcher {
                 break;
             }
             let received = blob.len() - offset;
-            let resume = if error.is_transfer() { stalled.after(received) } else { Resume::Stop };
+            let resume = if error.is_retryable() { stalled.after(received) } else { Resume::Stop };
             let wait = match resume {
                 Resume::Stop => return Err(error),
                 Resume::Now => None,
@@ -351,6 +423,14 @@ impl Fetcher {
                 break;
             };
             blob.extend_from_slice(&chunk?);
+        }
+        let received = blob.len() as u64;
+        if received < entry.blob_len {
+            return Err(FetchError::EarlyEof {
+                start_height: entry.start_height,
+                received,
+                expected: entry.blob_len,
+            });
         }
         Ok(())
     }
@@ -418,7 +498,7 @@ impl StalledResumes {
 
 /// The `Display` form of an error, then of each of its sources, joined with `: `. Thus a log
 /// shows why a transfer stopped: the I/O error below `HTTP body failed`, for example.
-struct ErrorChain<'a>(&'a (dyn std::error::Error + Send + Sync));
+pub(crate) struct ErrorChain<'a>(pub(crate) &'a (dyn std::error::Error + Send + Sync));
 
 impl fmt::Display for ErrorChain<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

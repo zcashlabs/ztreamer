@@ -1,9 +1,18 @@
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use ed25519_zebra::SigningKey;
 use tempfile::TempDir;
 use tokio::sync::Notify;
+use tonic::Status;
 use zakura_chain::subtree::NoteCommitmentSubtreeIndex;
 use ztreamer_chain::{
     codec::{RANGE_SIZE, RangeDecoder, encode_range},
@@ -22,7 +31,7 @@ use ztreamer_snapshot::{
 use super::*;
 use crate::{
     attest::NodeError,
-    fetch::{HttpSource, PEER_RANGE_STREAMS, PeerSource},
+    fetch::{BlobStream, HttpSource, PEER_RANGE_STREAMS, PeerSource},
     range::{Check, Reject},
     test_utils::{FileServer, PeerServer, SEED, Snapshot, SourceIndex},
 };
@@ -466,4 +475,194 @@ fn a_cancel_in_an_epoch_is_a_cancel_of_the_import() {
     let reject = Reject::BlobCount { entries: 1, blobs: 0 };
     let error = ImportError::from_epoch_error(2_999, reject.into());
     assert!(matches!(error, ImportError::Epoch { epoch: 2_999, .. }), "{error:?}");
+}
+
+/// An in-memory [`RangeSource`] whose first `failures_left` calls to `manifest` fail with
+/// `make_error`.
+struct FlakyManifestSource {
+    manifest: Manifest,
+    blobs: BTreeMap<u32, Bytes>,
+    failures_left: AtomicU32,
+    make_error: fn() -> FetchError,
+    attempts: Arc<AtomicU32>,
+    first_failure: Arc<Notify>,
+}
+
+impl std::fmt::Debug for FlakyManifestSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlakyManifestSource").finish_non_exhaustive()
+    }
+}
+
+impl FlakyManifestSource {
+    fn from_import(
+        import: &Import,
+        failures: u32,
+        make_error: fn() -> FetchError,
+    ) -> (Self, Arc<AtomicU32>, Arc<Notify>) {
+        let blobs = import
+            .snapshot
+            .manifest
+            .entries()
+            .iter()
+            .map(|entry| {
+                let bytes =
+                    Bytes::from(sealed_range_blob(&import.source.index, entry.start_height));
+                (entry.start_height, bytes)
+            })
+            .collect();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let first_failure = Arc::new(Notify::new());
+        let source = Self {
+            manifest: import.snapshot.manifest.clone(),
+            blobs,
+            failures_left: AtomicU32::new(failures),
+            make_error,
+            attempts: Arc::clone(&attempts),
+            first_failure: Arc::clone(&first_failure),
+        };
+        (source, attempts, first_failure)
+    }
+}
+
+#[async_trait]
+impl RangeSource for FlakyManifestSource {
+    async fn manifest(&self) -> Result<Manifest, FetchError> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let remaining = self.failures_left.load(Ordering::Relaxed);
+        if remaining > 0 {
+            self.failures_left.fetch_sub(1, Ordering::Relaxed);
+            self.first_failure.notify_one();
+            return Err((self.make_error)());
+        }
+        Ok(self.manifest.clone())
+    }
+
+    async fn fetch_blob(
+        &self,
+        entry: &ManifestEntry,
+        offset: u64,
+    ) -> Result<BlobStream, FetchError> {
+        let blob = self.blobs[&entry.start_height].slice(offset as usize..);
+        Ok(Box::pin(tokio_stream::once(Ok(blob))))
+    }
+}
+
+#[tokio::test]
+async fn fresh_start_retries_transient_manifest_failure_then_succeeds() {
+    let import = Import::new(10).await;
+    let (source, attempts, _) = FlakyManifestSource::from_import(&import, 2, || {
+        FetchError::Grpc(Status::unavailable("starting"))
+    });
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let report = importer.run(shutdown).await.unwrap();
+
+    assert_eq!((report.epochs, report.ranges, report.stopped), (1, 10, false));
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    // Two retries wait 500 ms + 1 s = 1.5 s.
+    assert!(start.elapsed() >= Duration::from_millis(1_500), "{:?}", start.elapsed());
+    import.assert_target_has_source_blobs();
+}
+
+#[tokio::test]
+async fn fresh_start_gives_up_after_persistent_manifest_failures() {
+    let import = Import::new(10).await;
+    let (source, attempts, _) = FlakyManifestSource::from_import(&import, u32::MAX, || {
+        FetchError::Grpc(Status::unavailable("down"))
+    });
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let error = importer.run(shutdown).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ImportError::Fetch(FetchError::Grpc(status)) if status.code() == tonic::Code::Unavailable),
+        "{error:?}"
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), StartupRetry::DEFAULT_MAX_RETRIES + 1);
+    let elapsed = start.elapsed();
+    assert!(
+        (Duration::from_millis(15_500)..Duration::from_secs(16)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn fresh_start_does_not_retry_terminal_manifest_errors() {
+    let import = Import::new(10).await;
+    let (source, attempts, _) = FlakyManifestSource::from_import(&import, u32::MAX, || {
+        FetchError::Signature { path: "manifest.json".to_owned() }
+    });
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let error = importer.run(shutdown).await.unwrap_err();
+
+    assert!(matches!(error, ImportError::Fetch(FetchError::Signature { .. })), "{error:?}");
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn shutdown_during_manifest_backoff_returns_promptly() {
+    let import = Import::new(10).await;
+    let (source, attempts, first_failure) =
+        FlakyManifestSource::from_import(&import, u32::MAX, || {
+            FetchError::Grpc(Status::unavailable("down"))
+        });
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (stop, shutdown) = watch::channel(false);
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let trigger = tokio::spawn(async move {
+        first_failure.notified().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(true).unwrap();
+    });
+    let report = importer.run(shutdown).await.unwrap();
+    trigger.await.unwrap();
+
+    assert_eq!((report.epochs, report.ranges, report.stopped), (0, 0, true));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    let elapsed = start.elapsed();
+    assert!(
+        (Duration::from_millis(100)..Duration::from_millis(500)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn sealed_index_does_not_retry_transient_manifest_failure() {
+    let import = Import::new(RANGES).await;
+    import.seal_target_through(9_999);
+    let (source, attempts, _) = FlakyManifestSource::from_import(&import, u32::MAX, || {
+        FetchError::Grpc(Status::unavailable("down"))
+    });
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let error = importer.run(shutdown).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ImportError::Fetch(FetchError::Grpc(status)) if status.code() == tonic::Code::Unavailable),
+        "{error:?}"
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

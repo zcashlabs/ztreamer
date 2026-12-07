@@ -15,7 +15,7 @@ use eyre::{Result, WrapErr};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use zakura_chain::parameters::Network;
 use ztreamer_index::index::Index;
-use ztreamer_service::DEFAULT_MAX_CONCURRENT_RANGES;
+use ztreamer_service::WorkLimits;
 use ztreamer_sync::pipeline::PipelineConfig;
 
 use crate::{
@@ -133,32 +133,33 @@ impl ServerConfig {
     }
 }
 
-/// The concurrency limits of the gRPC server, as the flags of lightwalletd of the same names.
+/// The concurrency limits of the gRPC server and the wallet service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GrpcLimits {
     /// The HTTP/2 streams that one client connection can have open at a time
     /// (`SETTINGS_MAX_CONCURRENT_STREAMS`). It applies to each service on the gRPC listener.
     /// `None` sets no limit.
     pub max_concurrent_streams: Option<NonZeroU32>,
-    /// The block-range streams (`GetBlockRange` and `GetBlockRangeNullifiers`) that run at a
-    /// time, over all connections. `None` sets no limit.
-    pub max_concurrent_ranges: Option<NonZeroUsize>,
+    /// The server-wide concurrency limits of the wallet service, over all connections. Currently
+    /// only [`WorkLimits::ranges`] is enforced by the RPC handlers; the remaining classes take
+    /// effect as follow-up changes wire them in.
+    pub work: WorkLimits,
 }
 
 impl GrpcLimits {
     /// The default of [`Self::max_concurrent_streams`], as in lightwalletd.
     pub const DEFAULT_MAX_CONCURRENT_STREAMS: NonZeroU32 = NonZeroU32::new(100).unwrap();
-    /// The default of [`Self::max_concurrent_ranges`]. lightwalletd defaults it to 200.
-    pub const DEFAULT_MAX_CONCURRENT_RANGES: NonZeroUsize = DEFAULT_MAX_CONCURRENT_RANGES;
+    /// The default of [`WorkLimits::ranges`]. lightwalletd defaults it to 200.
+    pub const DEFAULT_MAX_CONCURRENT_RANGES: NonZeroUsize = WorkLimits::DEFAULT_RANGES;
 }
 
 impl Default for GrpcLimits {
     /// [`Self::DEFAULT_MAX_CONCURRENT_STREAMS`] streams for each connection and
-    /// [`Self::DEFAULT_MAX_CONCURRENT_RANGES`] block-range streams.
+    /// [`WorkLimits::default`] for the wallet service work classes.
     fn default() -> Self {
         Self {
             max_concurrent_streams: Some(Self::DEFAULT_MAX_CONCURRENT_STREAMS),
-            max_concurrent_ranges: Some(Self::DEFAULT_MAX_CONCURRENT_RANGES),
+            work: WorkLimits::default(),
         }
     }
 }

@@ -38,7 +38,7 @@ use ztreamer_chain::codec::{
     decode_range_record,
 };
 use ztreamer_index::index::{
-    Index, IndexError,
+    Index, IndexError, IndexSnapshot,
     range_meta::{Attested, NodeId, RangeMeta, VerifyState},
 };
 use ztreamer_snapshot::{
@@ -105,9 +105,10 @@ impl RangeMetaFiller {
         Self { index, backend, verified_by, reads: TaskTracker::new() }
     }
 
-    /// Fills the missing rows once. Then fills them again each time a new snapshot shows that
-    /// `sealed_through` changed. Stops when the caller drops the snapshot sender, or when `stop`
-    /// completes.
+    /// Fills the missing rows once. Then fills them again each time a new snapshot shows a new
+    /// index generation with missing `range_meta` rows (for example, a newly sealed range or a
+    /// deep reorg that replaced sealed ranges). Stops when the caller drops the snapshot sender,
+    /// or when `stop` completes.
     ///
     /// A stop cancels the pass, but not an index read that runs on a blocking thread. `run`
     /// waits for that read. Thus when `run` returns, no task of the filler holds the index, and
@@ -131,11 +132,11 @@ impl RangeMetaFiller {
 
     /// The loop of [`Self::run`]. Returns when the caller drops the snapshot sender.
     async fn fill_on_each_snapshot(&self, mut snapshots: watch::Receiver<ServingSnapshot>) {
-        // `None` until a pass completes. Then the `sealed_through` that the pass covered.
+        // `None` until a pass completes. Then the index generation that the pass covered.
         let mut covered = None;
         loop {
             match self.pass(covered).await {
-                Ok(sealed_through) => covered = Some(sealed_through),
+                Ok(generation) => covered = Some(generation),
                 Err(error) => {
                     warn!(%error, "range metadata fill failed; the next snapshot starts it again")
                 }
@@ -146,13 +147,18 @@ impl RangeMetaFiller {
         }
     }
 
-    /// Fills the missing rows if `sealed_through` is not `covered`. Returns the `sealed_through`
-    /// that the pass covered. A pass that has work is a `replicator.fill_pass` root span.
-    async fn pass(&self, covered: Option<Option<u32>>) -> Result<Option<u32>, FillError> {
-        let sealed_through = self.blocking(|index| Ok(index.state()?.sealed_through())).await?;
-        if covered == Some(sealed_through) {
-            return Ok(sealed_through);
-        }
+    /// Fills any missing rows when `covered` is not the index's current generation and the sealed
+    /// ranges do not have a contiguous `range_meta` prefix. Returns the generation that the pass
+    /// checked or filled. A pass that has work (or the first pass) is a `replicator.fill_pass`
+    /// root span.
+    async fn pass(&self, covered: Option<u64>) -> Result<u64, FillError> {
+        let (generation, sealed_through, slots) =
+            match self.blocking(move |index| PassPlan::read(index, covered)).await? {
+                PassPlan::Covered(generation) => return Ok(generation),
+                PassPlan::Fill { generation, sealed_through, slots } => {
+                    (generation, sealed_through, slots)
+                }
+            };
         let span = tracing::info_span!(
             parent: None,
             "replicator.fill_pass",
@@ -162,21 +168,22 @@ impl RangeMetaFiller {
             otel.status_code = Empty,
             otel.status_description = Empty,
         );
-        let filled = self.fill_missing(sealed_through, covered.is_none()).instrument(span.clone());
+        let filled =
+            self.fill_missing(sealed_through, slots, covered.is_none()).instrument(span.clone());
         filled.await.inspect_err(|error| {
             span.record("otel.status_code", "ERROR");
             span.record("otel.status_description", tracing::field::display(error));
         })?;
-        Ok(sealed_through)
+        Ok(generation)
     }
 
-    /// Fills the missing rows through `sealed_through`. The first pass logs its start.
+    /// Fills the missing rows in `slots`. The first pass logs its start.
     async fn fill_missing(
         &self,
         sealed_through: Option<u32>,
+        slots: Vec<Slot>,
         first: bool,
     ) -> Result<(), FillError> {
-        let slots = self.blocking(move |index| Slot::scan(index, sealed_through)).await?;
         let mut pending = slots.iter().filter(|slot| slot.row.is_none()).count() as u64;
         Span::current().record("pending", pending);
         if first {
@@ -184,15 +191,20 @@ impl RangeMetaFiller {
         }
 
         let mut epoch = Epoch::default();
+        let mut previous_end_hash = None;
         let mut filled = 0;
         for slot in slots {
-            if let Some((epoch_end, end_tree_sizes)) = slot.row {
-                epoch.advance(epoch_end, end_tree_sizes);
+            if let Some(row) = slot.row
+                && row.epoch_end == epoch.closes_at(row.end_tree_sizes)
+            {
+                epoch.advance(row.epoch_end, row.end_tree_sizes);
+                previous_end_hash = Some(row.end_hash);
                 continue;
             }
-            let meta = self.fill(slot.start, epoch).await?;
+            let meta = self.fill(slot.start, epoch, previous_end_hash).await?;
             epoch.advance(meta.entry.epoch_end, meta.entry.end_tree_sizes);
-            pending -= 1;
+            previous_end_hash = Some(meta.entry.end_hash);
+            pending = pending.saturating_sub(1);
             filled += 1;
             Span::current().record("filled", filled);
             if filled % LOG_EVERY == 0 {
@@ -203,15 +215,22 @@ impl RangeMetaFiller {
         Ok(())
     }
 
-    /// Builds and writes the row of the range at `start`. `epoch` is the epoch state before it.
+    /// Builds and writes the row of the range at `start`. `epoch` is the epoch state before it,
+    /// and `previous_end_hash` is the end hash of the preceding range (or `None` for range 0).
     #[tracing::instrument(
         name = "replicator.fill_range",
         level = "debug",
         skip_all,
         fields(start_height = start)
     )]
-    async fn fill(&self, start: u32, epoch: Epoch) -> Result<RangeMeta, FillError> {
-        let read = self.blocking(move |index| RangeRead::read(index, start)).await?;
+    async fn fill(
+        &self,
+        start: u32,
+        epoch: Epoch,
+        previous_end_hash: Option<block::Hash>,
+    ) -> Result<RangeMeta, FillError> {
+        let read =
+            self.blocking(move |index| RangeRead::read(index, start, previous_end_hash)).await?;
         let end = &read.last;
         let trees = self.backend.tree_state(end.hash).await?;
         let subtree_roots = self.subtree_roots(&read).await?;
@@ -283,36 +302,80 @@ impl RangeMetaFiller {
     }
 }
 
+/// What one index snapshot says the next pass needs to do.
+enum PassPlan {
+    /// Every sealed range at `generation` already has a `range_meta` row.
+    Covered(u64),
+    /// The pass should log startup or fill the missing rows scanned at `generation`.
+    Fill { generation: u64, sealed_through: Option<u32>, slots: Vec<Slot> },
+}
+
+impl PassPlan {
+    /// Inspects the latest index snapshot against the previously `covered` generation.
+    ///
+    /// A write that changes `sealed_ranges` or deletes `range_meta` always advances the index
+    /// generation. When the generation is unchanged, the prior coverage still holds. When the
+    /// generation advanced, checking `range_meta_filled_through` against `sealed_through` catches
+    /// both newly sealed ranges and same-height deep reorgs without decoding rows on ordinary
+    /// mutable-block appends.
+    fn read(index: &Index, covered: Option<u64>) -> Result<Self, FillError> {
+        let snapshot = index.latest()?;
+        let state = snapshot.state();
+        let generation = state.generation();
+        if covered == Some(generation) {
+            return Ok(Self::Covered(generation));
+        }
+        let sealed_through = state.sealed_through();
+        if covered.is_some() && snapshot.range_meta_filled_through()? == sealed_through {
+            return Ok(Self::Covered(generation));
+        }
+        let slots = Slot::scan(&snapshot, sealed_through)?;
+        Ok(Self::Fill { generation, sealed_through, slots })
+    }
+}
+
 /// A sealed range as a scan finds it.
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     /// The first height of the range.
     start: u32,
-    /// `epoch_end` and `end_tree_sizes` of the range's row, or `None` when it has no row.
-    row: Option<(bool, TreeSizes)>,
+    /// Summary of the range's existing row, or `None` when it has no row.
+    row: Option<SlotRow>,
 }
 
 impl Slot {
     /// Each sealed range through `sealed_through`, in ascending order.
-    fn scan(index: &Index, sealed_through: Option<u32>) -> Result<Vec<Self>, FillError> {
+    fn scan(
+        index_snapshot: &IndexSnapshot<'_>,
+        sealed_through: Option<u32>,
+    ) -> Result<Vec<Self>, FillError> {
         let Some(sealed_through) = sealed_through else {
             return Ok(Vec::new());
         };
-        let index_snapshot = index.latest()?;
         (0..=sealed_through)
             .step_by(RANGE_SIZE as usize)
             .map(|start| {
-                let row = index_snapshot
-                    .range_meta(start)?
-                    .map(|meta| (meta.entry.epoch_end, meta.entry.end_tree_sizes));
+                let row = index_snapshot.range_meta(start)?.map(|meta| SlotRow {
+                    epoch_end: meta.entry.epoch_end,
+                    end_tree_sizes: meta.entry.end_tree_sizes,
+                    end_hash: meta.entry.end_hash,
+                });
                 Ok(Self { start, row })
             })
             .collect()
     }
 }
 
-/// What the index gives for the row of one range. The last record and the digest come from the
-/// same blob read.
+/// The fields of an existing `range_meta` row that a fill pass needs.
+#[derive(Clone, Copy, Debug)]
+struct SlotRow {
+    epoch_end: bool,
+    end_tree_sizes: TreeSizes,
+    end_hash: block::Hash,
+}
+
+/// What the index gives for the row of one range. The last record, predecessor check, and digest
+/// come from the same snapshot.
 struct RangeRead {
     start: u32,
     /// The tree sizes before the first block of the range.
@@ -323,14 +386,30 @@ struct RangeRead {
 }
 
 impl RangeRead {
-    fn read(index: &Index, start: u32) -> Result<Self, FillError> {
-        let blob = index.latest()?.sealed_range(start)?.ok_or(FillError::Replaced { start })?;
+    fn read(
+        index: &Index,
+        start: u32,
+        previous_end_hash: Option<block::Hash>,
+    ) -> Result<Self, FillError> {
+        let snapshot = index.latest()?;
+        let blob = snapshot.sealed_range(start)?.ok_or(FillError::Replaced { start })?;
         let last = decode_range_record(&blob, RANGE_SIZE as usize - 1)?;
-        let start_tree_sizes = start
-            .checked_sub(1)
-            .map(|height| Self::record(index, height))
-            .transpose()?
-            .map_or(TreeSizes::default(), |record| record.end_tree_sizes);
+        let start_tree_sizes = match start.checked_sub(1) {
+            Some(previous_height) => {
+                // If a deep reorg replaced any range below `start` after `Slot::scan`, its
+                // metadata was deleted (or the predecessor block hash changed). Abort this pass
+                // so the next pass rescans from the first missing range with fresh epoch state.
+                if snapshot.range_meta_filled_through()? < Some(previous_height) {
+                    return Err(FillError::Replaced { start });
+                }
+                let previous: CompactBlockRecord = snapshot.block(previous_height)?;
+                if previous_end_hash != Some(previous.hash) {
+                    return Err(FillError::Replaced { start });
+                }
+                previous.end_tree_sizes
+            }
+            None => TreeSizes::default(),
+        };
         Ok(Self {
             start,
             start_tree_sizes,
@@ -338,11 +417,6 @@ impl RangeRead {
             blob_digest: BlobDigest::hash(&blob),
             blob_len: blob.len() as u64,
         })
-    }
-
-    /// The record at `height` in the current generation.
-    fn record(index: &Index, height: u32) -> Result<CompactBlockRecord, FillError> {
-        Ok(index.latest()?.block(height)?)
     }
 }
 
@@ -410,130 +484,4 @@ impl Epoch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ztreamer_index::test_utils::{range_meta_row, sealed_range_blob};
-    use ztreamer_service::test_utils::EmptyChain;
-
-    fn open(dir: &tempfile::TempDir) -> Arc<Index> {
-        Arc::new(
-            Index::open(dir.path(), 512 * 1024 * 1024, "Mainnet", block::Hash([9; 32])).unwrap(),
-        )
-    }
-
-    async fn filler(index: &Arc<Index>) -> RangeMetaFiller {
-        let verified_by = NodeId { url: "embedded".into(), version: "test".into() };
-        RangeMetaFiller::new(Arc::clone(index), Arc::new(EmptyChain), verified_by)
-    }
-
-    fn empty_records(count: u32) -> Vec<CompactBlockRecord> {
-        (0..count).map(|height| ztreamer_chain::test_utils::record(height, Vec::new())).collect()
-    }
-
-    #[tokio::test]
-    async fn fills_a_row_for_each_sealed_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = open(&dir);
-        let records = ztreamer_chain::test_utils::mixed_records(3_010);
-        let state = ztreamer_index::test_utils::populate(&index, &records, Some(2_999));
-        let (sender, snapshots) = watch::channel(ServingSnapshot::from(state));
-        drop(sender);
-        filler(&index).await.run(snapshots, std::future::pending()).await;
-
-        for start in [0, 1_000, 2_000] {
-            let meta = range_meta_row(&index, start);
-            let blob = sealed_range_blob(&index, start);
-            let last = &records[start as usize + 999];
-            let entry = &meta.entry;
-            assert_eq!((entry.start_height, entry.end_height), (start, start + 999));
-            assert_eq!((entry.end_hash, entry.end_tree_sizes), (last.hash, last.end_tree_sizes));
-            assert_eq!(entry.blob_digest, BlobDigest::hash(&blob));
-            assert_eq!(entry.blob_len, blob.len() as u64);
-            assert!(!entry.epoch_end);
-            assert_eq!(meta.state, VerifyState::Verified);
-            assert_eq!(meta.verified_by.unwrap().url, "embedded");
-            assert_eq!(meta.attested.unwrap().end_hash, last.hash);
-        }
-        assert_eq!(index.latest().unwrap().range_meta(3_000).unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn run_returns_after_the_index_read_that_a_stop_cancels() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = open(&dir);
-        let filler = filler(&index).await;
-        // A stop cancels the await of this read. The read goes on, on its blocking thread.
-        let read = filler.blocking(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            Ok(())
-        });
-        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), read).await;
-        assert!(cancelled.is_err());
-        let (_sender, snapshots) = watch::channel(ServingSnapshot::from(index.state().unwrap()));
-
-        filler.run(snapshots, std::future::ready(())).await;
-
-        assert_eq!(Arc::strong_count(&index), 1);
-    }
-
-    #[tokio::test]
-    async fn a_restart_fills_only_the_missing_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = open(&dir);
-        let records = ztreamer_chain::test_utils::mixed_records(3_010);
-        ztreamer_index::test_utils::populate(&index, &records[..2_010], Some(1_999));
-        assert_eq!(filler(&index).await.pass(None).await.unwrap(), Some(1_999));
-
-        // Mark the row of range 1,000. A filler that writes it again removes the mark.
-        let mut marked = range_meta_row(&index, 1_000);
-        marked.verified_by = Some(NodeId { url: "marked".into(), version: String::new() });
-        index.put_range_meta(1_000, &marked).unwrap();
-        let first = range_meta_row(&index, 0);
-
-        ztreamer_index::test_utils::populate(&index, &records[2_010..], Some(2_999));
-        assert_eq!(filler(&index).await.pass(None).await.unwrap(), Some(2_999));
-        assert_eq!(range_meta_row(&index, 0), first);
-        assert_eq!(range_meta_row(&index, 1_000), marked);
-        assert_eq!(range_meta_row(&index, 2_000).entry.end_hash, records[2_999].hash);
-    }
-
-    #[tokio::test]
-    async fn epoch_end_marks_every_tenth_range_across_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = open(&dir);
-        let records = empty_records(11_010);
-        ztreamer_index::test_utils::populate(&index, &records[..5_010], Some(4_999));
-        filler(&index).await.pass(None).await.unwrap();
-        ztreamer_index::test_utils::populate(&index, &records[5_010..], Some(10_999));
-        filler(&index).await.pass(None).await.unwrap();
-
-        let epoch_ends: Vec<_> = (0..11)
-            .filter(|range| range_meta_row(&index, range * RANGE_SIZE).entry.epoch_end)
-            .collect();
-        assert_eq!(epoch_ends, [9]);
-    }
-
-    #[test]
-    fn an_epoch_closes_at_one_million_commitments() {
-        let sizes = |sapling, orchard| TreeSizes { sapling, orchard, ironwood: 0 };
-        let mut epoch = Epoch::default();
-        assert!(!epoch.closes_at(sizes(999_999, 0)));
-        assert!(epoch.closes_at(sizes(500_000, 500_000)));
-        epoch.advance(true, sizes(1_000_000, 0));
-        assert_eq!(epoch, Epoch { ranges: 0, start_commitments: 1_000_000 });
-        epoch.advance(false, sizes(1_000_010, 0));
-        assert!(!epoch.closes_at(sizes(1_999_999, 0)));
-        assert!(epoch.closes_at(sizes(2_000_000, 0)));
-    }
-
-    #[test]
-    fn subtree_span_covers_the_subtrees_that_complete() {
-        let span = |before, after| {
-            SubtreeSpan::between(before, after).map(|span| (span.first.0, span.count.0))
-        };
-        assert_eq!(span(0, 65_535), None);
-        assert_eq!(span(65_535, 65_536), Some((0, 1)));
-        assert_eq!(span(65_536, 131_071), None);
-        assert_eq!(span(10, 200_000), Some((0, 3)));
-    }
-}
+mod tests;

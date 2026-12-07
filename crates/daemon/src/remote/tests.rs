@@ -1,18 +1,27 @@
-use std::{future, time::Duration};
+use std::{
+    future,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
+use http::StatusCode;
 use serde_json::json;
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 use tonic::transport::Server;
+use tracing::Instrument as _;
 use zakura_chain::{
     block::{Block, Height, genesis::regtest_genesis_block},
     serialization::ZcashDeserializeInto as _,
 };
 use zakura_test::vectors::BLOCK_TESTNET_GENESIS_BYTES;
-use ztreamer_chain::test_utils::grow_chain;
+use ztreamer_chain::test_utils::{capture_spans, grow_chain};
 use ztreamer_index::index::SEAL_DEPTH;
 use ztreamer_protocol::proto::{Empty, compact_tx_streamer_client::CompactTxStreamerClient};
 use ztreamer_remote::{
-    Secret,
+    Method, RetryPolicy, RpcConfig, Secret,
     test_utils::{MockChain, MockNode, Reply},
 };
 
@@ -407,4 +416,302 @@ async fn the_node_gets_the_credentials_of_the_url_and_of_the_default_cookie() {
     assert_eq!(basic.as_deref(), Some("Basic dXNAZXI6aHVudGVyMg=="));
     let cookie = headers(format!("http://127.0.0.1:{port}")).await;
     assert_eq!(cookie.as_deref(), Some("Basic X19jb29raWVfXzpzZWNyZXQ="));
+}
+
+/// A remote node pointing at `mock` with one fast retry per call and a short `getblockchaininfo`
+/// timeout so readiness tests exercise the outer poll loop quickly.
+fn fast_node(mock: &MockNode) -> RemoteNode {
+    let retry = RetryPolicy {
+        max_retries: 1,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(1),
+    };
+    let config = mock
+        .config()
+        .with_retry(retry)
+        .with_method_timeout(Method::GetBlockchainInfo.name(), Duration::from_millis(50));
+    RemoteNode::new(ZakuraClient::new(RpcClient::new(config).unwrap()), Replica::new(None, None))
+}
+
+#[test]
+fn waits_for_retryable_rpc_failures_then_succeeds() {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let long_warmup: &'static str = Box::leak("w".repeat(2048).into_boxed_str());
+    let ((info, seen_len), lines) = capture_spans(|| {
+        runtime.block_on(async {
+            let chain = MockChain::new(&chain(10));
+            // `fast_node` makes 2 attempts per outer poll. Alternating failure kinds and warm-up
+            // with an oversized message must still emit at most one warn and one info event, each
+            // with a bounded error field:
+            // - poll 1 (requests 0..2): ConnectionClosed -> warn once
+            // - poll 2 (requests 2..4): IN_WARMUP (oversized) -> info once (truncated)
+            // - poll 3 (requests 4..6): HTTP 503 -> debug
+            // - poll 4 (requests 6..8): IN_WARMUP (oversized) -> debug (truncated)
+            // - poll 5 (requests 8..10): Timeout -> debug
+            // - poll 6 (request 10): success
+            let mock = MockNode::start(move |n, request| match n {
+                0..2 => Reply::Close,
+                2..4 | 6..8 => Reply::Error { code: RpcCode::IN_WARMUP, message: long_warmup },
+                4..6 => Reply::Status { status: StatusCode::SERVICE_UNAVAILABLE, body: "busy" },
+                8..10 => Reply::Delay(Duration::from_millis(200), Box::new(Reply::Close)),
+                _ => chain.reply(request),
+            })
+            .await;
+            let node = fast_node(&mock);
+            let shutdown = CancellationToken::new();
+            let span = tracing::info_span!("test.retryable_readiness");
+            let info = timeout(
+                Duration::from_secs(30),
+                node.blockchain_info_when_up(&shutdown).instrument(span),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (info, mock.seen().len())
+        })
+    });
+
+    let ControlFlow::Continue(info) = info else { panic!("no shutdown was sent") };
+    assert_eq!(info.blocks(), Height(10));
+    assert_eq!(seen_len, 11);
+
+    let test_events: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            line["spans"]
+                .as_array()
+                .is_some_and(|spans| spans.iter().any(|s| s["name"] == "test.retryable_readiness"))
+        })
+        .collect();
+    let readiness_messages = [
+        "remote zakura call failed transiently; retrying",
+        "waiting for remote zakura to end its warm-up",
+        "remote zakura is still not ready",
+        "remote zakura is still in warm-up",
+    ];
+    let count = |message: &str| {
+        test_events.iter().filter(|line| line["fields"]["message"] == message).count()
+    };
+    assert_eq!(count("remote zakura call failed transiently; retrying"), 1);
+    assert_eq!(count("waiting for remote zakura to end its warm-up"), 1);
+    assert_eq!(count("remote zakura is still not ready"), 2);
+    assert_eq!(count("remote zakura is still in warm-up"), 1);
+    for event in test_events.iter().filter(|line| {
+        line["fields"]["message"].as_str().is_some_and(|m| readiness_messages.contains(&m))
+    }) {
+        let error = event["fields"]["error"].as_str().expect("readiness event logs error");
+        assert!(
+            error.len() <= MAX_LOG_ERROR_BYTES,
+            "logged error exceeded {MAX_LOG_ERROR_BYTES} bytes: {}",
+            error.len()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waits_for_truncated_response_body_then_succeeds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_for_task = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        let info = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let nth = requests_for_task.fetch_add(1, Ordering::SeqCst);
+            let mut request_bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                stream.readable().await.unwrap();
+                match stream.try_read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        request_bytes.extend_from_slice(&buf[..n]);
+                        if request_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                            && request_bytes.last() == Some(&b'}')
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => panic!("read request: {error}"),
+                }
+            }
+            let response = if nth < 2 {
+                // Truncated body triggers a read-side `RpcError::Transport` (`!is_unsent()`).
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"json"
+                    .to_vec()
+            } else {
+                let body_start =
+                    request_bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&request_bytes[body_start..]).unwrap();
+                let body = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "result": info,
+                    "id": parsed["id"],
+                }))
+                .unwrap();
+                let mut raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                raw.extend_from_slice(&body);
+                raw
+            };
+            let mut written = 0;
+            while written < response.len() {
+                stream.writable().await.unwrap();
+                match stream.try_write(&response[written..]) {
+                    Ok(n) => written += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => panic!("write response: {error}"),
+                }
+            }
+        }
+    });
+
+    let retry = RetryPolicy {
+        max_retries: 1,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(1),
+    };
+    let rpc_config = RpcConfig::new(format!("http://{addr}/").parse().unwrap()).with_retry(retry);
+    let node = RemoteNode::new(
+        ZakuraClient::new(RpcClient::new(rpc_config).unwrap()),
+        Replica::new(None, None),
+    );
+    let shutdown = CancellationToken::new();
+    let result = timeout(Duration::from_secs(10), node.blockchain_info_when_up(&shutdown))
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert!(matches!(result, ControlFlow::Continue(_)));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_retryable_rpc_failures_fail_fast() {
+    type MakeReply = fn() -> Reply;
+    let cases: [(&str, MakeReply); 6] = [
+        ("401 unauthorized", || Reply::Status { status: StatusCode::UNAUTHORIZED, body: "denied" }),
+        ("403 forbidden", || Reply::Status { status: StatusCode::FORBIDDEN, body: "denied" }),
+        ("500 internal error", || Reply::Status {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: "boom",
+        }),
+        ("malformed body", || Reply::Status { status: StatusCode::OK, body: "not json" }),
+        ("decode mismatch", || Reply::Result(json!({"unexpected": true}))),
+        ("method not found", || Reply::Error {
+            code: RpcCode::METHOD_NOT_FOUND,
+            message: "Method not found",
+        }),
+    ];
+
+    for (label, reply) in cases {
+        let mock = MockNode::start(move |_, _| reply()).await;
+        let node = fast_node(&mock);
+        let shutdown = CancellationToken::new();
+        let started = Instant::now();
+        let result =
+            timeout(Duration::from_millis(500), node.blockchain_info_when_up(&shutdown)).await;
+        assert!(result.is_ok(), "{label}: should fail immediately without sleeping");
+        assert!(result.unwrap().is_err(), "{label}: should return an error");
+        assert!(
+            started.elapsed() < READY_POLL_INTERVAL,
+            "{label}: elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(mock.seen().len(), 1, "{label}: must not retry");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_stops_readiness_polling_on_retryable_failures() {
+    // Shutdown during the poll sleep after retryable failures exhaust client retries.
+    let mock = MockNode::start(|_, _| Reply::Status {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        body: "busy",
+    })
+    .await;
+    let node = fast_node(&mock);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { node.blockchain_info_when_up(&shutdown).await }
+    });
+    timeout(Duration::from_secs(5), async {
+        while mock.seen().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client exhausts its retries");
+
+    let started = Instant::now();
+    shutdown.cancel();
+    let result = timeout(Duration::from_millis(300), task)
+        .await
+        .expect("shutdown interrupts poll sleep")
+        .unwrap()
+        .unwrap();
+    assert!(result.is_break());
+    assert!(started.elapsed() < Duration::from_millis(300));
+
+    // Shutdown while an RPC call is stalled in flight.
+    let stalled =
+        MockNode::start(|_, _| Reply::Delay(Duration::from_secs(30), Box::new(Reply::Close))).await;
+    let node = RemoteNode::new(
+        ZakuraClient::new(RpcClient::new(stalled.config()).unwrap()),
+        Replica::new(None, None),
+    );
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { node.blockchain_info_when_up(&shutdown).await }
+    });
+    timeout(Duration::from_secs(5), async {
+        while stalled.seen().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("stalled request reached server");
+
+    let started = Instant::now();
+    shutdown.cancel();
+    let result = timeout(Duration::from_millis(300), task)
+        .await
+        .expect("shutdown interrupts in-flight stall")
+        .unwrap()
+        .unwrap();
+    assert!(result.is_break());
+    assert!(started.elapsed() < Duration::from_millis(300));
+}
+
+#[test]
+fn short_error_truncates_oversized_messages_on_utf8_boundary() {
+    let short = RpcError::Rpc {
+        method: "getblockchaininfo".into(),
+        code: RpcCode::IN_WARMUP,
+        message: "Loading block index...".into(),
+    };
+    assert_eq!(ShortError(&short).to_string(), short.to_string());
+
+    let long_utf8 = RpcError::Rpc {
+        method: "getblockchaininfo".into(),
+        code: RpcCode::IN_WARMUP,
+        message: "é".repeat(MAX_LOG_ERROR_BYTES),
+    };
+    let full = long_utf8.to_string();
+    let truncated = ShortError(&long_utf8).to_string();
+    assert!(full.len() > MAX_LOG_ERROR_BYTES);
+    assert!(truncated.len() <= MAX_LOG_ERROR_BYTES);
+    assert!(full.starts_with(&truncated));
 }

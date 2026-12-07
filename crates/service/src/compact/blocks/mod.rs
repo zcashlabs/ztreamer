@@ -13,7 +13,9 @@ use ztreamer_index::index::IndexError;
 use ztreamer_protocol::{EncodedCompactBlock, proto};
 
 use self::node::node_record;
-use super::{BlockKey, CompactService, RpcStream, ensure_ready, reorganized};
+use super::{
+    BlockKey, CompactService, RpcStream, ensure_ready, reorganized, work_limit::WorkClass,
+};
 use crate::project::{PoolSelection, add_transparent_txs, project_block};
 
 impl CompactService {
@@ -163,7 +165,7 @@ impl CompactService {
         {
             return Err(Status::unavailable("canonical head source is stale"));
         }
-        let permit = self.range_streams.admit().await?;
+        let permit = self.work_limit(WorkClass::Ranges).admit().await?;
         let index = Arc::clone(&self.index);
         let ascending = start <= end;
         let durable_tip = snapshot.durable_tip.map(|tip| tip.height);

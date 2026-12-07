@@ -3,6 +3,7 @@
 //! the head from that node over JSON-RPC. It starts no node in this process.
 
 use std::{
+    fmt,
     ops::ControlFlow,
     path::{Path, PathBuf},
     time::Duration,
@@ -24,7 +25,7 @@ use zakura_rpc::client::GetBlockchainInfoResponse;
 use ztreamer_index::index::range_meta::NodeId;
 use ztreamer_remote::{
     Auth, NodeChain, NodeUrl, RemoteBackend, RemoteHeadSource, RemoteTailSource, RpcClient,
-    RpcCode, ZakuraClient,
+    RpcCode, RpcError, ZakuraClient,
 };
 use ztreamer_service::{CompactService, NodeVersion};
 
@@ -36,6 +37,9 @@ use crate::{
 
 /// The time between two `getblockchaininfo` calls while the remote node is not ready.
 const READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum bytes of a formatted RPC error written into one readiness-poll log event.
+const MAX_LOG_ERROR_BYTES: usize = 512;
 
 /// The configuration of the remote mode: the `--remote-rpc` node, its credentials, and the
 /// import of `--replicate-from` that the node attests.
@@ -145,14 +149,17 @@ impl RemoteNode {
         NodeId { url: self.client.rpc().url().to_string(), version: String::new() }
     }
 
-    /// `getblockchaininfo`, sent again after [`READY_POLL_INTERVAL`] while the node is out of
-    /// reach or answers [`RpcCode::IN_WARMUP`]. It logs the first wait of each kind at `info` or
-    /// `warn`, and the waits after it at `debug`. Breaks on shutdown.
+    /// `getblockchaininfo`, sent again after [`READY_POLL_INTERVAL`] while the node fails with a
+    /// retryable error ([`RpcError::is_retryable`]), including [`RpcCode::IN_WARMUP`], unreachable
+    /// connections, stalls, closed connections, read errors, and transient HTTP statuses. It logs
+    /// the first warm-up wait at `info`, the first other retryable failure at `warn`, and every
+    /// further wait at `debug`, truncating the logged error to [`MAX_LOG_ERROR_BYTES`].
+    /// Non-retryable errors return immediately. Breaks on shutdown.
     async fn blockchain_info_when_up(
         &self,
         shutdown: &CancellationToken,
     ) -> Result<ControlFlow<(), GetBlockchainInfoResponse>> {
-        let (mut logged_warm_up, mut logged_unsent) = (false, false);
+        let (mut logged_warm_up, mut logged_retryable) = (false, false);
         loop {
             let Some(result) =
                 shutdown.run_until_cancelled(self.client.get_blockchain_info()).await
@@ -160,24 +167,28 @@ impl RemoteNode {
                 return Ok(ControlFlow::Break(()));
             };
             match result {
+                Ok(info) => return Ok(ControlFlow::Continue(info)),
                 Err(error) if error.rpc_code() == Some(RpcCode::IN_WARMUP) => {
+                    let error = ShortError(&error);
                     if std::mem::replace(&mut logged_warm_up, true) {
                         debug!(%error, "remote zakura is still in warm-up");
                     } else {
                         info!(%error, "waiting for remote zakura to end its warm-up");
                     }
                 }
-                Err(error) if error.is_unsent() => {
-                    if std::mem::replace(&mut logged_unsent, true) {
-                        debug!(%error, "remote zakura still refuses connections");
-                    } else {
+                Err(error) if error.is_retryable() => {
+                    let unsent = error.is_unsent();
+                    let error = ShortError(&error);
+                    if std::mem::replace(&mut logged_retryable, true) {
+                        debug!(%error, "remote zakura is still not ready");
+                    } else if unsent {
                         warn!(%error, "waiting for remote zakura to accept connections");
+                    } else {
+                        warn!(%error, "remote zakura call failed transiently; retrying");
                     }
                 }
-                result => {
-                    return result
-                        .map(ControlFlow::Continue)
-                        .wrap_err("read the chain of the remote zakura node");
+                Err(error) => {
+                    return Err(error).wrap_err("read the chain of the remote zakura node");
                 }
             }
             if shutdown.run_until_cancelled(tokio::time::sleep(READY_POLL_INTERVAL)).await.is_none()
@@ -191,7 +202,8 @@ impl RemoteNode {
 impl Node for RemoteNode {
     type Components = RemoteComponents;
 
-    /// Reads the network from the node. It waits while the node is out of reach or in warm-up.
+    /// Reads the network from the node. It waits while the node is out of reach, in warm-up, or
+    /// failing transiently.
     async fn network(&mut self, shutdown: &CancellationToken) -> Result<ControlFlow<(), Network>> {
         let url = self.client.rpc().url();
         info!(host = url.host(), port = url.port_u16(), "using remote zakura");
@@ -323,6 +335,18 @@ impl HistoricalSource for ReplicaImport {
     async fn fill(self, stage: &StageContext<'_>) -> Result<ControlFlow<()>> {
         let Self { node, info } = self;
         node.replica.import(&node.client, node.id(), &info, stage).await
+    }
+}
+
+/// Displays an [`RpcError`] truncated to [`MAX_LOG_ERROR_BYTES`] on a UTF-8 boundary, so a remote
+/// node cannot inflate readiness logs with an oversized error message.
+struct ShortError<'a>(&'a RpcError);
+
+impl fmt::Display for ShortError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.0.to_string();
+        let end = text.floor_char_boundary(MAX_LOG_ERROR_BYTES);
+        f.write_str(&text[..end])
     }
 }
 

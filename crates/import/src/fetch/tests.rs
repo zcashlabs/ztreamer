@@ -33,6 +33,34 @@ impl Fetcher {
 }
 
 /// A source that sends the first `bytes` bytes of `blob` after the offset of each request,
+/// then ends the stream cleanly without sending an error. It records the offset of each request.
+#[derive(Debug)]
+struct ShortStreamSource {
+    blob: Bytes,
+    bytes: usize,
+    offsets: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait]
+impl RangeSource for ShortStreamSource {
+    async fn manifest(&self) -> Result<Manifest, FetchError> {
+        unimplemented!("the tests read blobs only")
+    }
+
+    async fn fetch_blob(
+        &self,
+        _entry: &ManifestEntry,
+        offset: u64,
+    ) -> Result<BlobStream, FetchError> {
+        self.offsets.lock().unwrap().push(offset);
+        let tail = self.blob.slice(offset as usize..);
+        let sent = tail.slice(..self.bytes.min(tail.len()));
+        let chunks = if sent.is_empty() { Vec::new() } else { vec![Ok(sent)] };
+        Ok(Box::pin(tokio_stream::iter(chunks)))
+    }
+}
+
+/// A source that sends the first `bytes` bytes of `blob` after the offset of each request,
 /// then fails with `status`. It records the offset of each request.
 #[derive(Debug)]
 struct FailingSource {
@@ -180,11 +208,49 @@ fn stalled_resumes_double_the_wait_and_stop_at_the_limit() {
 }
 
 #[test]
-fn a_peer_refusal_that_a_new_request_does_not_change_is_no_transfer_error() {
-    let refusals = [Status::not_found(""), Status::out_of_range(""), Status::unimplemented("")];
-    assert!(refusals.into_iter().all(|status| !FetchError::Grpc(status).is_transfer()));
-    let cuts = [Status::aborted(""), Status::unavailable(""), Status::internal("")];
-    assert!(cuts.into_iter().all(|status| FetchError::Grpc(status).is_transfer()));
+fn fetch_error_classification_separates_retryable_out_of_reach_and_terminal() {
+    let retryable = [
+        FetchError::EarlyEof { start_height: 0, received: 10, expected: 20 },
+        FetchError::Grpc(Status::aborted("")),
+        FetchError::Grpc(Status::unavailable("")),
+        FetchError::Grpc(Status::deadline_exceeded("")),
+        FetchError::Grpc(Status::internal("")),
+    ];
+    for error in retryable {
+        assert_eq!(error.kind(), FetchErrorKind::Retryable, "{error:?}");
+        assert!(error.is_retryable(), "{error:?}");
+        assert!(error.is_out_of_reach(), "{error:?}");
+    }
+
+    let out_of_reach = [
+        FetchError::Stalled,
+        FetchError::Grpc(Status::not_found("")),
+        FetchError::Grpc(Status::out_of_range("")),
+        FetchError::Grpc(Status::invalid_argument("")),
+        FetchError::Grpc(Status::failed_precondition("")),
+        FetchError::Grpc(Status::permission_denied("")),
+        FetchError::Grpc(Status::unauthenticated("")),
+        FetchError::Grpc(Status::unimplemented("")),
+    ];
+    for error in out_of_reach {
+        assert_eq!(error.kind(), FetchErrorKind::OutOfReach, "{error:?}");
+        assert!(!error.is_retryable(), "{error:?}");
+        assert!(error.is_out_of_reach(), "{error:?}");
+    }
+
+    let terminal = [
+        FetchError::Url("not a url".to_owned()),
+        FetchError::Status { path: "latest.json".to_owned(), status: StatusCode::NOT_FOUND },
+        FetchError::LatestHeight { latest: 999, manifest: 1_999 },
+        FetchError::Version(99),
+        FetchError::Signature { path: "manifest.json".to_owned() },
+        FetchError::Digest { start_height: 0, mismatch: BlobMismatch::Digest },
+    ];
+    for error in terminal {
+        assert_eq!(error.kind(), FetchErrorKind::Terminal, "{error:?}");
+        assert!(!error.is_retryable(), "{error:?}");
+        assert!(!error.is_out_of_reach(), "{error:?}");
+    }
 }
 
 /// A fetcher of the blob of range 1000 from a [`FailingSource`], the entry, the blob, and the
@@ -229,6 +295,52 @@ async fn transfers_with_no_progress_stop_after_the_resume_limit() {
     assert!(matches!(&error, FetchError::Grpc(status) if status.code() == Code::Unavailable));
     let requests = MAX_RESUMES_WITHOUT_PROGRESS as usize + 1;
     assert_eq!(*offsets.lock().unwrap(), vec![0; requests]);
+}
+
+#[tokio::test]
+async fn a_clean_early_eof_resumes_from_the_offset_and_completes() {
+    let http = Http::new().await;
+    let entry = http.snapshot.manifest.entries()[1].clone();
+    let blob = Bytes::from(http.blob(1_000));
+    let chunk = blob.len() / 3;
+    let offsets = Arc::default();
+    let source =
+        ShortStreamSource { blob: blob.clone(), bytes: chunk, offsets: Arc::clone(&offsets) };
+    let fetcher = Fetcher::with_test_resume_rule(Box::new(source));
+
+    assert_eq!(fetcher.blob(&entry).await.unwrap(), blob);
+    let expected: Vec<u64> = (0..blob.len()).step_by(chunk).map(|offset| offset as u64).collect();
+    assert_eq!(*offsets.lock().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn repeated_clean_early_eof_without_progress_stops_after_the_resume_limit() {
+    let http = Http::new().await;
+    let entry = http.snapshot.manifest.entries()[1].clone();
+    let blob = Bytes::from(http.blob(1_000));
+    let offsets = Arc::default();
+    let source = ShortStreamSource { blob, bytes: 0, offsets: Arc::clone(&offsets) };
+    let fetcher = Fetcher::new(Box::new(source));
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let error = fetcher.blob(&entry).await.unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            FetchError::EarlyEof { start_height, received: 0, expected }
+                if start_height == entry.start_height && expected == entry.blob_len
+        ),
+        "{error:?}"
+    );
+    assert!(error.is_retryable());
+    assert!(error.is_out_of_reach());
+    let requests = MAX_RESUMES_WITHOUT_PROGRESS as usize + 1;
+    assert_eq!(*offsets.lock().unwrap(), vec![0; requests]);
+    // 1 + 2 + 4 + 8 + 16 = 31 s (plus up to 1 ms per timer-wheel tick).
+    let elapsed = start.elapsed();
+    assert!((Duration::from_secs(31)..Duration::from_secs(32)).contains(&elapsed), "{elapsed:?}");
 }
 
 #[test]

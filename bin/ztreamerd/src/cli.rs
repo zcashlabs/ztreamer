@@ -14,7 +14,7 @@ use eyre::{Result, eyre};
 use hex::FromHex as _;
 use ztreamer_daemon::{
     DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, RemoteConfig, ReplicaSource,
-    ServerConfig, SyncConfig, TelemetryConfig, TlsFiles, run_daemon,
+    ServerConfig, SyncConfig, TelemetryConfig, TlsFiles, WorkLimits, run_daemon,
 };
 use ztreamer_remote::NodeUrl;
 use ztreamer_sync::pipeline::PipelineConfig;
@@ -113,7 +113,7 @@ struct DaemonArgs {
     /// Maximum GetBlockRange and GetBlockRangeNullifiers streams served at a time, over all
     /// connections. A request waits up to 10 s for a slot, then fails with UNAVAILABLE. 0 sets no
     /// limit. lightwalletd defaults it to 200.
-    #[arg(long, default_value_t = GrpcLimits::DEFAULT_MAX_CONCURRENT_RANGES.get())]
+    #[arg(long, default_value_t = WorkLimits::DEFAULT_RANGES.get())]
     max_concurrent_blockrange: usize,
 
     /// Prometheus metrics listener.
@@ -214,7 +214,8 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
             ping_very_insecure: args.ping_very_insecure,
             limits: GrpcLimits {
                 max_concurrent_streams: NonZeroU32::new(args.grpc_max_concurrent_streams),
-                max_concurrent_ranges: NonZeroUsize::new(args.max_concurrent_blockrange),
+                work: WorkLimits::default()
+                    .with_ranges(NonZeroUsize::new(args.max_concurrent_blockrange)),
             },
             readiness: ReadinessConfig {
                 max_tip_age: (args.max_tip_age > 0).then(|| Duration::from_secs(args.max_tip_age)),
@@ -372,6 +373,38 @@ mod tests {
         assert_eq!(readiness(&[]).max_tip_age, Some(Duration::from_secs(300)));
         assert_eq!(readiness(&["--max-tip-age", "90"]).max_tip_age, Some(Duration::from_secs(90)));
         assert_eq!(readiness(&["--max-tip-age", "0"]).max_tip_age, None);
+    }
+
+    #[test]
+    fn blockrange_limit_flag_defaults_overrides_and_zero_disables() {
+        let limits = |flags: &[&str]| {
+            let args = Cli::parse_from(["ztreamerd"].iter().chain(flags)).daemon;
+            DaemonConfig::try_from(args).unwrap().servers.limits
+        };
+        assert_eq!(limits(&[]), GrpcLimits::default());
+        assert_eq!(
+            limits(&["--max-concurrent-blockrange", "4"]).work,
+            WorkLimits::default().with_ranges(NonZeroUsize::new(4))
+        );
+        assert_eq!(
+            limits(&["--max-concurrent-blockrange", "0"]).work,
+            WorkLimits::default().with_ranges(None)
+        );
+
+        // Unconnected work classes must not be advertised as CLI flags until handlers enforce them.
+        for flag in [
+            "--max-concurrent-mempool",
+            "--max-concurrent-mempool-streams",
+            "--max-concurrent-address",
+            "--max-concurrent-tree-state",
+            "--max-concurrent-unary-block",
+            "--max-concurrent-send-transaction",
+        ] {
+            assert!(
+                Cli::try_parse_from(["ztreamerd", flag, "4"]).is_err(),
+                "{flag} should not be exposed before its handler enforces it"
+            );
+        }
     }
 
     #[test]

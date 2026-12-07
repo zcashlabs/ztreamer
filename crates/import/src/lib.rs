@@ -18,6 +18,7 @@ pub mod importer;
 mod metrics;
 pub mod proof;
 pub mod range;
+pub mod retry;
 pub mod sample;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

@@ -70,6 +70,7 @@ use self::{epoch_import::EpochImport, progress::ImportProgress};
 use crate::{
     attest::{Attestor, EpochError, NodeError},
     fetch::{FetchError, Fetcher, RangeSource},
+    retry::StartupRetry,
     sample::{SamplePlan, Sampler},
 };
 
@@ -279,6 +280,7 @@ pub struct Importer {
     node: TrustedNode,
     index: Arc<Index>,
     config: ImportConfig,
+    startup_retry: StartupRetry,
 }
 
 impl Importer {
@@ -289,23 +291,45 @@ impl Importer {
         index: Arc<Index>,
         config: ImportConfig,
     ) -> Self {
-        Self { fetcher: Fetcher::new(source), node, index, config }
+        Self {
+            fetcher: Fetcher::new(source),
+            node,
+            index,
+            config,
+            startup_retry: StartupRetry::default(),
+        }
+    }
+
+    /// Sets the retry policy used for transient manifest fetch errors on a fresh startup
+    /// (when the index has no sealed tip).
+    #[must_use]
+    pub const fn with_startup_retry(mut self, startup_retry: StartupRetry) -> Self {
+        self.startup_retry = startup_retry;
+        self
     }
 
     /// Imports the epochs of the manifest after the sealed tip of the index, as the module
     /// docs give.
     ///
-    /// When `shutdown` becomes `true`, the importer completes the epoch that it installs, and
-    /// the import stops. The import drops the other epochs. The future is `Send + 'static`. The
-    /// caller spawns it.
+    /// When the index has no sealed tip, retryable manifest fetch errors are retried under
+    /// [`StartupRetry`] while observing `shutdown`. When `shutdown` becomes `true`, the importer
+    /// stops waiting or completes the epoch that it installs, and the import stops. The import
+    /// drops the other epochs. The future is `Send + 'static`. The caller spawns it.
     pub async fn run(
         self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<ImportReport, ImportError> {
-        let manifest = self.fetcher.manifest().await?;
-        self.check_identity(&manifest)?;
         let state = self.blocking(|index| index.state()).await?;
         let sealed = state.sealed_through();
+        let Some(manifest) = self.fetch_manifest(sealed, &mut shutdown).await? else {
+            return Ok(ImportReport {
+                sealed_through: sealed,
+                verified_through: state.verified_through(),
+                stopped: true,
+                ..ImportReport::default()
+            });
+        };
+        self.check_identity(&manifest)?;
         let tip = manifest.sealed_through();
         if let Some(index) = sealed.filter(|&sealed| sealed >= tip) {
             return Err(ImportError::Ahead { index, manifest: tip });
@@ -335,10 +359,7 @@ impl Importer {
         let mut progress = ImportProgress::start(&epochs);
         let blob_byte_budget = Arc::new(Semaphore::new(MAX_BLOB_BYTES_BEFORE_INSTALL as usize));
         let stop_signal = async move {
-            // A dropped sender never stops the import.
-            if shutdown.wait_for(|&stop| stop).await.is_err() {
-                future::pending::<()>().await;
-            }
+            wait_for_shutdown(&mut shutdown).await;
         };
         let epochs = stream::iter(epoch_import.epochs_to_import())
             .then(|at| {
@@ -384,6 +405,20 @@ impl Importer {
         // Only the shutdown signal ends the epochs early: an error returns above.
         report.stopped = next_epoch < epoch_import.epochs_to_import().end;
         Ok(report)
+    }
+
+    /// Reads the manifest from the source.
+    ///
+    /// When `sealed` is `None`, retryable [`FetchError`]s are retried under
+    /// [`Self::startup_retry`]. Returns `Ok(None)` when `shutdown` fires before a manifest
+    /// arrives.
+    async fn fetch_manifest(
+        &self,
+        sealed: Option<u32>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Manifest>, ImportError> {
+        let retry = if sealed.is_none() { self.startup_retry } else { StartupRetry::NONE };
+        Ok(retry.run("manifest", wait_for_shutdown(shutdown), || self.fetcher.manifest()).await?)
     }
 
     /// Refuses a manifest for another network or genesis block than the index.
@@ -457,6 +492,13 @@ impl Importer {
     ) -> Result<T, ImportError> {
         let index = Arc::clone(&self.index);
         Ok(BlockingTask::spawn(move || call(&index)).join().await??)
+    }
+}
+
+/// Resolves when `shutdown` becomes `true`. A dropped sender never stops the import.
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|&stop| stop).await.is_err() {
+        future::pending::<()>().await;
     }
 }
 
