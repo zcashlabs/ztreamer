@@ -4952,11 +4952,13 @@ name = "ztreamer-backend"
 version = "0.3.0"
 dependencies = [
  "blake2b_simd",
+ "proptest",
  "thiserror",
  "tonic",
  "zakura-chain",
  "zakura-node-services",
  "zakura-sapling-crypto",
+ "zakura-test",
  "ztreamer-snapshot",
 ]
 
@@ -4975,6 +4977,7 @@ name = "ztreamer-chain"
 version = "0.3.0"
 dependencies = [
  "criterion",
+ "proptest",
  "prost",
  "serde_json",
  "thiserror",
@@ -5039,6 +5042,7 @@ dependencies = [
 name = "ztreamer-embedded"
 version = "0.3.0"
 dependencies = [
+ "proptest",
  "tempfile",
  "thiserror",
  "tokio",
@@ -5191,6 +5195,7 @@ dependencies = [
  "incrementalmerkletree",
  "lru",
  "percent-encoding",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
@@ -5252,6 +5257,7 @@ dependencies = [
  "hex",
  "metrics",
  "metrics-util",
+ "proptest",
  "prost",
  "serde_json",
  "tempfile",
