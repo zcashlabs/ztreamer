@@ -16,6 +16,7 @@ use tokio::{
     sync::Notify,
     time::{Instant, timeout},
 };
+use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Status,
@@ -44,10 +45,15 @@ use ztreamer_index::{
 };
 use ztreamer_protocol::{
     proto::{BlockId, Empty, compact_tx_streamer_client::CompactTxStreamerClient},
-    replicate::{ListRangesRequest, replicator_client::ReplicatorClient},
+    replicate::{
+        Empty as ReplicateEmpty, ExportInfo, GetRangeRequest, ListRangesRequest, RangeChunk,
+        replicator_client::ReplicatorClient,
+        replicator_server::{Replicator, ReplicatorServer},
+    },
 };
 use ztreamer_remote::test_utils::{MockChain, MockNode, Reply};
-use ztreamer_replicator::{SnapshotExport, snapshot_writer::SnapshotWriter};
+use ztreamer_replicator::{ReplicatorService, SnapshotExport, snapshot_writer::SnapshotWriter};
+use ztreamer_sync::head::ServingSnapshot;
 
 use super::*;
 use crate::{
@@ -641,21 +647,91 @@ async fn sealed_connect_skips_immediately_when_out_of_reach() {
     let source: ReplicaSource = "127.0.0.1:9067".parse().unwrap();
     let replica = Replica::new(Some(source.clone()), Some(key));
     let shutdown = CancellationToken::new();
-    let attempts = Arc::new(AtomicU32::new(0));
-    let start = Instant::now();
 
-    let result = replica
-        .connect_with_retry(&source, Some(9_999), &shutdown, || {
-            let attempts = Arc::clone(&attempts);
-            async move {
-                attempts.fetch_add(1, Ordering::Relaxed);
-                Err(FetchError::Stalled)
-            }
-        })
-        .await
-        .unwrap();
+    for make_error in [
+        || FetchError::Stalled,
+        || FetchError::Grpc(Status::not_found("missing")),
+        || FetchError::Grpc(Status::permission_denied("denied")),
+        || FetchError::Grpc(Status::unimplemented("unsupported")),
+    ] {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let start = Instant::now();
+        let result = replica
+            .connect_with_retry(&source, Some(9_999), &shutdown, || {
+                let attempts = Arc::clone(&attempts);
+                let error = make_error();
+                async move {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    Err(error)
+                }
+            })
+            .await
+            .unwrap();
 
-    assert!(matches!(result, ControlFlow::Continue(None)));
-    assert_eq!(attempts.load(Ordering::Relaxed), 1);
-    assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(matches!(result, ControlFlow::Continue(None)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+}
+
+/// A Replicator peer that lists ranges normally from its inner [`ReplicatorService`] but refuses
+/// every `GetRange` request with `NOT_FOUND`.
+struct RefusingPeer(ReplicatorService);
+
+#[tonic::async_trait]
+impl Replicator for RefusingPeer {
+    type ListRangesStream = <ReplicatorService as Replicator>::ListRangesStream;
+    type GetRangeStream =
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<RangeChunk, Status>> + Send>>;
+
+    async fn get_export_info(
+        &self,
+        request: tonic::Request<ReplicateEmpty>,
+    ) -> Result<tonic::Response<ExportInfo>, Status> {
+        self.0.get_export_info(request).await
+    }
+
+    async fn list_ranges(
+        &self,
+        request: tonic::Request<ListRangesRequest>,
+    ) -> Result<tonic::Response<Self::ListRangesStream>, Status> {
+        self.0.list_ranges(request).await
+    }
+
+    async fn get_range(
+        &self,
+        _request: tonic::Request<GetRangeRequest>,
+    ) -> Result<tonic::Response<Self::GetRangeStream>, Status> {
+        Err(Status::not_found("range refused"))
+    }
+}
+
+/// A peer that lists ranges and then refuses `GetRange` with `NOT_FOUND` must not prevent a
+/// replica with an existing sealed tip from falling back to its node and catching up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_replica_skips_import_when_peer_refuses_get_range() {
+    let snapshot = Snapshot::new().await;
+    let (_chain, node) = snapshot.node().await;
+    let peer_records =
+        Snapshot::records(&snapshot.blocks[..=usize::try_from(SEALED + 10).unwrap()]);
+    let peer_source = SourceIndex::with_range_meta(&peer_records, SEALED).await;
+    let (_sender, snapshots) = watch::channel(ServingSnapshot::from(peer_source.state));
+    let service =
+        ReplicatorService::new(Arc::clone(&peer_source.index), snapshots, &Network::Mainnet);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let server = Server::builder().add_service(ReplicatorServer::new(RefusingPeer(service)));
+    tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
+
+    let blocks = &snapshot.blocks[..=usize::try_from(9_999 + 10).unwrap()];
+    let sealed = SourceIndex::sealed(&Snapshot::records(blocks), 9_999).into_dir();
+    let mut config = remote_config(sealed.path(), &node.url().to_string(), &peer_addr.to_string());
+    config.index.map_size = NonZeroUsize::new(1 << 30).unwrap();
+    config.sync.index_only = true;
+
+    let run = timeout(Duration::from_secs(60), daemon(config, SEED, future::pending()));
+    run.await.expect("the replica stops by itself").unwrap();
+
+    let state = Index::open_existing(sealed.path(), 1 << 30).unwrap().state().unwrap();
+    assert_eq!(state.durable_tip().map(|tip| tip.height), Some(TIP - SEAL_DEPTH));
 }

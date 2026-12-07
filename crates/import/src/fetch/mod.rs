@@ -238,7 +238,7 @@ impl FetchError {
     /// Classifies this error for retry, resume, and out-of-reach handling.
     ///
     /// Every variant is matched explicitly so that any new [`FetchError`] variant must be placed
-    /// into [`FetchErrorKind::Retryable`], [`FetchErrorKind::Stalled`], or
+    /// into [`FetchErrorKind::Retryable`], [`FetchErrorKind::OutOfReach`], or
     /// [`FetchErrorKind::Terminal`].
     pub fn kind(&self) -> FetchErrorKind {
         match self {
@@ -247,12 +247,12 @@ impl FetchError {
             }
             Self::Grpc(status) => {
                 if Self::is_permanent_grpc_code(status.code()) {
-                    FetchErrorKind::Terminal
+                    FetchErrorKind::OutOfReach
                 } else {
                     FetchErrorKind::Retryable
                 }
             }
-            Self::Stalled => FetchErrorKind::Stalled,
+            Self::Stalled => FetchErrorKind::OutOfReach,
             Self::Url(_)
             | Self::Status { .. }
             | Self::Tls(_)
@@ -276,10 +276,10 @@ impl FetchError {
         self.kind() == FetchErrorKind::Retryable
     }
 
-    /// Returns `true` when the source is out of reach: either a retryable transport or stream
-    /// failure, or [`Self::Stalled`].
+    /// Returns `true` when the source is out of reach: a retryable transport or stream failure,
+    /// [`Self::Stalled`], or a gRPC refusal from a peer.
     pub fn is_out_of_reach(&self) -> bool {
-        matches!(self.kind(), FetchErrorKind::Retryable | FetchErrorKind::Stalled)
+        matches!(self.kind(), FetchErrorKind::Retryable | FetchErrorKind::OutOfReach)
     }
 
     /// Returns `true` for a gRPC status that a new request cannot recover from.
@@ -305,13 +305,15 @@ pub enum FetchErrorKind {
     /// Retried during fresh startup (connect and manifest fetch) and resumed during blob
     /// transfers. Also counts as out of reach when an index already has a sealed tip.
     Retryable,
-    /// The source sent no byte for [`MAX_WAIT_WITHOUT_BYTES`].
+    /// The source stalled ([`FetchError::Stalled`]) or refused a gRPC request (e.g. `NotFound`
+    /// or `Unimplemented`).
     ///
-    /// Not retried or resumed because the transfer already waited out the stall limit. Still
-    /// counts as out of reach when an index already has a sealed tip.
-    Stalled,
-    /// A permanent error: bad URL, HTTP error status, permanent gRPC refusal, TLS setup error,
-    /// invalid manifest, bad signature, or mismatched blob length or digest.
+    /// Not retried or resumed because a new request will not recover, but still counts as out
+    /// of reach so a replica with an existing sealed tip can skip the import and continue from
+    /// its node.
+    OutOfReach,
+    /// A permanent error: bad URL, HTTP error status, TLS setup error, invalid manifest, bad
+    /// signature, or mismatched blob length or digest.
     ///
     /// Never retried and never skipped as out of reach.
     Terminal,

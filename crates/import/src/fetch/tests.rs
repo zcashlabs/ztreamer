@@ -208,7 +208,7 @@ fn stalled_resumes_double_the_wait_and_stop_at_the_limit() {
 }
 
 #[test]
-fn fetch_error_classification_separates_retryable_stalled_and_terminal() {
+fn fetch_error_classification_separates_retryable_out_of_reach_and_terminal() {
     let retryable = [
         FetchError::EarlyEof { start_height: 0, received: 10, expected: 20 },
         FetchError::Grpc(Status::aborted("")),
@@ -222,9 +222,21 @@ fn fetch_error_classification_separates_retryable_stalled_and_terminal() {
         assert!(error.is_out_of_reach(), "{error:?}");
     }
 
-    assert_eq!(FetchError::Stalled.kind(), FetchErrorKind::Stalled);
-    assert!(!FetchError::Stalled.is_retryable());
-    assert!(FetchError::Stalled.is_out_of_reach());
+    let out_of_reach = [
+        FetchError::Stalled,
+        FetchError::Grpc(Status::not_found("")),
+        FetchError::Grpc(Status::out_of_range("")),
+        FetchError::Grpc(Status::invalid_argument("")),
+        FetchError::Grpc(Status::failed_precondition("")),
+        FetchError::Grpc(Status::permission_denied("")),
+        FetchError::Grpc(Status::unauthenticated("")),
+        FetchError::Grpc(Status::unimplemented("")),
+    ];
+    for error in out_of_reach {
+        assert_eq!(error.kind(), FetchErrorKind::OutOfReach, "{error:?}");
+        assert!(!error.is_retryable(), "{error:?}");
+        assert!(error.is_out_of_reach(), "{error:?}");
+    }
 
     let terminal = [
         FetchError::Url("not a url".to_owned()),
@@ -233,13 +245,6 @@ fn fetch_error_classification_separates_retryable_stalled_and_terminal() {
         FetchError::Version(99),
         FetchError::Signature { path: "manifest.json".to_owned() },
         FetchError::Digest { start_height: 0, mismatch: BlobMismatch::Digest },
-        FetchError::Grpc(Status::not_found("")),
-        FetchError::Grpc(Status::out_of_range("")),
-        FetchError::Grpc(Status::invalid_argument("")),
-        FetchError::Grpc(Status::failed_precondition("")),
-        FetchError::Grpc(Status::permission_denied("")),
-        FetchError::Grpc(Status::unauthenticated("")),
-        FetchError::Grpc(Status::unimplemented("")),
     ];
     for error in terminal {
         assert_eq!(error.kind(), FetchErrorKind::Terminal, "{error:?}");
