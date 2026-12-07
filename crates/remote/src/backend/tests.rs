@@ -28,7 +28,8 @@ use zakura_rpc::client::{
 };
 use zakura_test::vectors::{BLOCK_MAINNET_1_BYTES, BLOCK_MAINNET_2_BYTES};
 use ztreamer_backend::{
-    AddressUtxo, AddressUtxoOutput, PqLock, Rejection, StateBackend, Submission, TransparentAddress,
+    AddressUtxo, AddressUtxoOutput, MinedHeight, PqLock, Rejection, StateBackend, Submission,
+    TransparentAddress,
 };
 
 /// The answers that `connect` and the tip reads need for a node on `network` with tip `tip`.
@@ -154,6 +155,7 @@ async fn transaction_parses_the_verbose_answer() {
     let coinbase = block_1().transactions[0].clone();
     let id = coinbase.hash();
     let mined = Arc::new(AtomicBool::new(true));
+    let side_tx = Arc::clone(&coinbase);
     let in_chain = mined.clone();
     let mock = mainnet(1, move |_, _| {
         let height = in_chain.load(Ordering::SeqCst).then_some(block::Height(1));
@@ -163,7 +165,7 @@ async fn transaction_parses_the_verbose_answer() {
     let backend = backend(&mock).await;
     let found = backend.transaction(id).await.unwrap().unwrap();
     assert_eq!(found.transaction.hash(), id);
-    assert_eq!(found.height, block::Height(1));
+    assert_eq!(found.height, MinedHeight::BestChain(block::Height(1)));
     // A mempool transaction is not in the best chain.
     mined.store(false, Ordering::SeqCst);
     assert!(backend.transaction(id).await.unwrap().is_none());
@@ -171,6 +173,17 @@ async fn transaction_parses_the_verbose_answer() {
     mined.store(true, Ordering::SeqCst);
     let error = backend.transaction(transaction::Hash([1; 32])).await.unwrap_err();
     assert!(matches!(error, BackendError::Unexpected(_)), "{error}");
+    // A side-chain answer (`height: -1`) preserves `MinedHeight::SideChain`.
+    let side_mock = mainnet(1, move |_, _| {
+        let mut obj = transaction_object(&side_tx, None);
+        obj["height"] = json!(-1);
+        Reply::Result(obj)
+    })
+    .await;
+    let side_backend = connect_backend(&side_mock, Network::Mainnet).await;
+    let side = side_backend.transaction(id).await.unwrap().unwrap();
+    assert_eq!(side.height, MinedHeight::SideChain);
+    assert_eq!(side.height.to_proto_height(), u64::MAX);
 }
 
 /// The verbose `getrawtransaction` answer for `transaction`, mined at `height` or in the

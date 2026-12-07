@@ -179,7 +179,7 @@ impl StateBackend for NodeBlocks {
     }
 
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
-        EmptyChain.block(hash).await
+        Ok(self.0.values().find(|(block, _)| block.hash() == hash).map(|(block, _)| block.clone()))
     }
 
     async fn block_at_height(

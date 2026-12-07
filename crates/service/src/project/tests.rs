@@ -204,7 +204,7 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
         let mut block = proto::CompactBlock { vtx: legacy.clone(), ..Default::default() };
         block.vtx[0].index = 1;
         let mut block = project_block(block, pools, false);
-        add_transparent_txs(&mut block, [&transparent, &orchard]);
+        add_transparent_txs(&mut block, [&transparent, &orchard], true, false);
         let mut expected = compact.clone();
         if expected.len() > 1 {
             expected[1].index = 1;
@@ -235,9 +235,13 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
 
 #[test]
 fn v7_pq_inputs_do_not_leak_into_legacy_compact_vin() {
-    use zakura_chain::{parameters::NetworkUpgrade, transaction::v7::V7Fields, transparent};
+    use zakura_chain::{
+        amount::Amount, parameters::NetworkUpgrade, transaction::v7::V7Fields, transparent,
+    };
 
     let legacy_prevout = [1_u8; 32];
+    let pq_prevout = [2_u8; 32];
+    let commitment = [0x33_u8; 32];
     let mixed = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: transaction::LockTime::unlocked(),
@@ -256,9 +260,16 @@ fn v7_pq_inputs_do_not_leak_into_legacy_compact_vin() {
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
             pq_inputs: vec![transparent::PqInput {
-                outpoint: transparent::OutPoint { hash: transaction::Hash([2_u8; 32]), index: 9 },
+                outpoint: transparent::OutPoint { hash: transaction::Hash(pq_prevout), index: 9 },
                 sequence: u32::MAX,
                 unlock_script: transparent::Script::new(&[0x01]),
+            }],
+            pq_outputs: vec![transparent::PqOutput {
+                value: Amount::try_from(456_u64).unwrap(),
+                lock: transparent::PqLock {
+                    parameters: transparent::PqParameters::Bonsai,
+                    commitment,
+                },
             }],
             ..V7Fields::default()
         }),
@@ -269,13 +280,48 @@ fn v7_pq_inputs_do_not_leak_into_legacy_compact_vin() {
         vtx: vec![proto::CompactTx { index: 0, txid: vec![0xaa; 32], ..Default::default() }],
         ..Default::default()
     };
-    add_transparent_txs(&mut block, [&mixed]);
+    add_transparent_txs(&mut block, [&mixed], true, false);
     assert_eq!(block.vtx.len(), 1);
     assert_eq!(
         block.vtx[0].vin,
         vec![proto::CompactTxIn { prevout_txid: legacy_prevout.to_vec(), prevout_index: 4 }]
     );
     assert_eq!(block.vtx[0].vout, vec![proto::TxOut { value: 123, script_pub_key: vec![0x51] }]);
+    assert!(block.vtx[0].pq_vin.is_empty());
+    assert!(block.vtx[0].pq_vout.is_empty());
+
+    // Selecting PQ only populates `pq_vin`/`pq_vout` with outpoint index `legacy_out_count + j`.
+    let mut pq_only_block = proto::CompactBlock {
+        vtx: vec![proto::CompactTx { index: 0, txid: vec![0xaa; 32], ..Default::default() }],
+        ..Default::default()
+    };
+    add_transparent_txs(&mut pq_only_block, [&mixed], false, true);
+    assert!(pq_only_block.vtx[0].vin.is_empty());
+    assert!(pq_only_block.vtx[0].vout.is_empty());
+    assert_eq!(
+        pq_only_block.vtx[0].pq_vin,
+        vec![proto::CompactTxIn { prevout_txid: pq_prevout.to_vec(), prevout_index: 9 }]
+    );
+    assert_eq!(
+        pq_only_block.vtx[0].pq_vout,
+        vec![proto::CompactPqTxOut {
+            value: 456,
+            format: 0,
+            scheme: 1,
+            commitment: commitment.to_vec(),
+            index: 1,
+        }]
+    );
+
+    // `GetBlockRangeNullifiers` ignores `TRANSPARENT` and `PQ_TRANSPARENT`.
+    let nullifier_pools = PoolSelection::from_nullifier_request(&[
+        proto::PoolType::Transparent as i32,
+        proto::PoolType::PqTransparent as i32,
+    ])
+    .unwrap();
+    assert!(!nullifier_pools.transparent);
+    assert!(!nullifier_pools.pq_transparent);
+    assert!(nullifier_pools.is_all());
 }
 
 #[test]

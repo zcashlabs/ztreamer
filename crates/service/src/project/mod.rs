@@ -25,12 +25,17 @@ const BLOCK_CHAIN_METADATA: u64 = 8;
 const TX_SPENDS: u64 = 4;
 const TX_OUTPUTS: u64 = 5;
 const TX_ACTIONS: u64 = 6;
+const TX_VIN: u64 = 7;
+const TX_VOUT: u64 = 8;
 const TX_IRONWOOD_ACTIONS: u64 = 9;
+const TX_PQ_VIN: u64 = 10;
+const TX_PQ_VOUT: u64 = 11;
 const ACTION_NULLIFIER: u64 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PoolSelection {
     pub(crate) transparent: bool,
+    pub(crate) pq_transparent: bool,
     sapling: bool,
     orchard: bool,
     ironwood: bool,
@@ -38,27 +43,68 @@ pub(crate) struct PoolSelection {
 
 impl PoolSelection {
     pub(crate) const fn is_all(self) -> bool {
-        !self.transparent && self.sapling && self.orchard && self.ironwood
+        !self.transparent && !self.pq_transparent && self.sapling && self.orchard && self.ironwood
     }
 
     pub(crate) fn from_request(pool_types: &[i32]) -> Result<Self, Status> {
         Self::from_mempool_request(pool_types)
     }
 
+    /// Validates `pool_types` for nullifier-only endpoints, ignoring `TRANSPARENT` and
+    /// `PQ_TRANSPARENT` and defaulting to all shielded pools if no shielded pool remains.
+    pub(crate) fn from_nullifier_request(pool_types: &[i32]) -> Result<Self, Status> {
+        let mut selection = Self {
+            transparent: false,
+            pq_transparent: false,
+            sapling: false,
+            orchard: false,
+            ironwood: false,
+        };
+        for &pool_type in pool_types {
+            match proto::PoolType::try_from(pool_type) {
+                Ok(proto::PoolType::Sapling) => selection.sapling = true,
+                Ok(proto::PoolType::Orchard) => selection.orchard = true,
+                Ok(proto::PoolType::Ironwood) => selection.ironwood = true,
+                Ok(proto::PoolType::Transparent | proto::PoolType::PqTransparent) => {}
+                Ok(proto::PoolType::Invalid) | Err(_) => {
+                    return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
+                }
+            }
+        }
+        if !selection.sapling && !selection.orchard && !selection.ironwood {
+            selection.sapling = true;
+            selection.orchard = true;
+            selection.ironwood = true;
+        }
+        Ok(selection)
+    }
+
     /// Empty means every shielded pool, for compatibility with legacy clients.
     pub(crate) fn from_mempool_request(pool_types: &[i32]) -> Result<Self, Status> {
         if pool_types.is_empty() {
-            return Ok(Self { transparent: false, sapling: true, orchard: true, ironwood: true });
+            return Ok(Self {
+                transparent: false,
+                pq_transparent: false,
+                sapling: true,
+                orchard: true,
+                ironwood: true,
+            });
         }
 
-        let mut selection =
-            Self { transparent: false, sapling: false, orchard: false, ironwood: false };
+        let mut selection = Self {
+            transparent: false,
+            pq_transparent: false,
+            sapling: false,
+            orchard: false,
+            ironwood: false,
+        };
         for &pool_type in pool_types {
             match proto::PoolType::try_from(pool_type) {
                 Ok(proto::PoolType::Sapling) => selection.sapling = true,
                 Ok(proto::PoolType::Orchard) => selection.orchard = true,
                 Ok(proto::PoolType::Ironwood) => selection.ironwood = true,
                 Ok(proto::PoolType::Transparent) => selection.transparent = true,
+                Ok(proto::PoolType::PqTransparent) => selection.pq_transparent = true,
                 Ok(proto::PoolType::Invalid) | Err(_) => {
                     return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
                 }
@@ -114,7 +160,7 @@ impl PoolSelection {
         nullifiers: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
-        let mut shielded = false;
+        let mut has_data = false;
         let mut action = Vec::new();
         for field in WireFields::new(transaction) {
             let field = field?;
@@ -123,6 +169,8 @@ impl PoolSelection {
                 TX_OUTPUTS => self.sapling && !nullifiers,
                 TX_ACTIONS => self.orchard,
                 TX_IRONWOOD_ACTIONS => self.ironwood,
+                TX_VIN | TX_VOUT => self.transparent && !nullifiers,
+                TX_PQ_VIN | TX_PQ_VOUT => self.pq_transparent && !nullifiers,
                 _ => {
                     out.extend_from_slice(field.bytes);
                     continue;
@@ -131,7 +179,7 @@ impl PoolSelection {
             if !keep {
                 continue;
             }
-            shielded = true;
+            has_data = true;
             if !nullifiers || field.number == TX_SPENDS {
                 out.extend_from_slice(field.bytes);
                 continue;
@@ -145,7 +193,7 @@ impl PoolSelection {
             }
             WireField::write_len(field.number, &action, out);
         }
-        Ok(shielded)
+        Ok(has_data)
     }
 }
 
@@ -168,6 +216,14 @@ pub(crate) fn project_block(
         if !pools.ironwood {
             tx.ironwood_actions.clear();
         }
+        if !pools.transparent || nullifiers {
+            tx.vin.clear();
+            tx.vout.clear();
+        }
+        if !pools.pq_transparent || nullifiers {
+            tx.pq_vin.clear();
+            tx.pq_vout.clear();
+        }
         if nullifiers {
             for action in tx.actions.iter_mut().chain(&mut tx.ironwood_actions) {
                 action.cmx.clear();
@@ -185,6 +241,10 @@ pub(crate) fn project_block(
                 || !tx.outputs.is_empty()
                 || !tx.actions.is_empty()
                 || !tx.ironwood_actions.is_empty()
+                || !tx.vin.is_empty()
+                || !tx.vout.is_empty()
+                || !tx.pq_vin.is_empty()
+                || !tx.pq_vout.is_empty()
         });
     }
     block
@@ -193,10 +253,18 @@ pub(crate) fn project_block(
 pub(crate) fn add_transparent_txs<'a>(
     block: &mut proto::CompactBlock,
     transactions: impl IntoIterator<Item = &'a transaction::Transaction>,
+    include_legacy: bool,
+    include_pq: bool,
 ) {
+    if !include_legacy && !include_pq {
+        return;
+    }
     for (index, tx) in transactions.into_iter().enumerate() {
-        let (vin, vout) = legacy_transparent_io(tx);
-        if vin.is_empty() && vout.is_empty() {
+        let (vin, vout) =
+            if include_legacy { legacy_transparent_io(tx) } else { (Vec::new(), Vec::new()) };
+        let (pq_vin, pq_vout) =
+            if include_pq { pq_transparent_io(tx) } else { (Vec::new(), Vec::new()) };
+        if vin.is_empty() && vout.is_empty() && pq_vin.is_empty() && pq_vout.is_empty() {
             continue;
         }
         let index = index as u64;
@@ -210,8 +278,14 @@ pub(crate) fn add_transparent_txs<'a>(
                 position
             }
         };
-        block.vtx[position].vin = vin;
-        block.vtx[position].vout = vout;
+        if include_legacy {
+            block.vtx[position].vin = vin;
+            block.vtx[position].vout = vout;
+        }
+        if include_pq {
+            block.vtx[position].pq_vin = pq_vin;
+            block.vtx[position].pq_vout = pq_vout;
+        }
     }
 }
 
@@ -249,17 +323,28 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
             Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
         })?;
         let mut compact_tx = convert_transaction(&transaction, pools);
-        if pools.transparent {
-            let transaction = transaction::Transaction::zcash_deserialize(bytes)
+        if pools.transparent || pools.pq_transparent {
+            let full = transaction::Transaction::zcash_deserialize(bytes)
                 .map_err(|error| Status::internal(error.to_string()))?;
-            let (vin, vout) = legacy_transparent_io(&transaction);
-            if !vin.is_empty() || !vout.is_empty() {
+            let (vin, vout) = if pools.transparent {
+                legacy_transparent_io(&full)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (pq_vin, pq_vout) = if pools.pq_transparent {
+                pq_transparent_io(&full)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if !vin.is_empty() || !vout.is_empty() || !pq_vin.is_empty() || !pq_vout.is_empty() {
                 let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
                     txid: txid.0.to_vec(),
                     ..Default::default()
                 });
                 compact_tx.vin = vin;
                 compact_tx.vout = vout;
+                compact_tx.pq_vin = pq_vin;
+                compact_tx.pq_vout = pq_vout;
             }
         }
         if let Some(transaction) = compact_tx {
@@ -321,6 +406,34 @@ fn legacy_transparent_io(
     (vin, vout)
 }
 
+/// Extracts post-quantum transparent inputs and outputs for `CompactTx.{pq_vin, pq_vout}`.
+fn pq_transparent_io(
+    tx: &transaction::Transaction,
+) -> (Vec<proto::CompactTxIn>, Vec<proto::CompactPqTxOut>) {
+    let pq_vin = tx
+        .pq_inputs()
+        .iter()
+        .map(|input| proto::CompactTxIn {
+            prevout_txid: input.outpoint.hash.0.to_vec(),
+            prevout_index: input.outpoint.index,
+        })
+        .collect();
+    let legacy_out_count = tx.outputs().len();
+    let pq_vout = tx
+        .pq_outputs()
+        .iter()
+        .enumerate()
+        .map(|(j, output)| proto::CompactPqTxOut {
+            value: output.value.into(),
+            format: u32::from(output.lock.parameters.format()),
+            scheme: u32::from(output.lock.parameters.scheme()),
+            commitment: output.lock.commitment.to_vec(),
+            index: u32::try_from(legacy_out_count + j).expect("output index fits in u32"),
+        })
+        .collect();
+    (pq_vin, pq_vout)
+}
+
 fn convert_transaction(
     transaction: &CompactTransaction,
     pools: PoolSelection,
@@ -366,6 +479,8 @@ fn convert_transaction(
         ironwood_actions,
         vin: Vec::new(),
         vout: Vec::new(),
+        pq_vin: Vec::new(),
+        pq_vout: Vec::new(),
     })
 }
 

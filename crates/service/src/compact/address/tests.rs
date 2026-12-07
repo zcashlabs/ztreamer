@@ -15,8 +15,8 @@ use zakura_chain::{
 };
 use zakura_test::vectors::BLOCK_MAINNET_949496_BYTES;
 use ztreamer_backend::{
-    AddressUtxo, AddressUtxoOutput, BackendError, BlockHandle, MinedTransaction, PqLock,
-    StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, AddressUtxoOutput, BackendError, BlockHandle, MinedHeight, MinedTransaction,
+    PqLock, StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
 };
 use ztreamer_index::index::Index;
 use ztreamer_protocol::{proto, wire::compact_tx_streamer_server::CompactTxStreamer as _};
@@ -72,7 +72,7 @@ impl StateBackend for PqMockBackend {
     ) -> Result<Option<MinedTransaction>, BackendError> {
         Ok(self.pq_tx.as_ref().filter(|tx| tx.hash() == hash).map(|tx| MinedTransaction {
             transaction: Arc::clone(tx).into(),
-            height: block::Height(50),
+            height: MinedHeight::BestChain(block::Height(50)),
         }))
     }
 

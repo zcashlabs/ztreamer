@@ -162,8 +162,6 @@ fn enforces_pqt_ua_5_rejection_matrix() {
     let mut receiver = [0u8; 33];
     receiver[0] = PQ_SCHEME_BONSAI;
     receiver[1..].copy_from_slice(&commitment);
-    let mut unknown_scheme_receiver = receiver;
-    unknown_scheme_receiver[0] = 2;
     let p2pkh = [0x11u8; 20];
 
     let invalid_cases: &[(&str, String)] = &[
@@ -183,8 +181,6 @@ fn enforces_pqt_ua_5_rejection_matrix() {
         ),
         // Pre-common#812 32-byte receiver (missing scheme byte).
         ("legacy_32_byte_pq_receiver", encode_ua_with_items("tu", &[(0x04, &commitment)])),
-        // Unknown PQ scheme byte.
-        ("unknown_pq_scheme", encode_ua_with_items("tu", &[(0x04, &unknown_scheme_receiver)])),
         // `zu` with a PQ receiver.
         ("zu_with_pq", encode_ua_with_items("zu", &[(0x04, &receiver)])),
         // Revision 0 `u` with a PQ receiver.
@@ -251,4 +247,14 @@ fn enforces_pqt_ua_5_rejection_matrix() {
         TransparentAddress::parse(&bad_pad, &Network::Mainnet),
         Err(ParseTransparentAddressError::Invalid)
     );
+
+    // Format-0 PQ receivers preserve any 1-byte scheme in `PqLock` and round-trip canonically,
+    // while unsupported output formats remain rejected by `PqLock::new`.
+    let mut alt_scheme_receiver = receiver;
+    alt_scheme_receiver[0] = 2;
+    let alt_encoded = encode_ua_with_items("tu", &[(0x04, &alt_scheme_receiver)]);
+    let parsed_alt = TransparentAddress::parse(&alt_encoded, &Network::Mainnet).unwrap();
+    assert_eq!(parsed_alt.pq_lock(), Some(PqLock { format: 0, scheme: 2, commitment }));
+    assert_eq!(parsed_alt.to_string(), alt_encoded);
+    assert!(PqLock::new(1, 1, commitment).is_none());
 }

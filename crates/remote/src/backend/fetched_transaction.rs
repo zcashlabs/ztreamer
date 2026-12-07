@@ -5,7 +5,7 @@ use zakura_chain::{
     transaction::{self, Transaction},
 };
 use zakura_rpc::client::{GetRawTransactionResponse, TransactionObject};
-use ztreamer_backend::BackendError;
+use ztreamer_backend::{BackendError, MinedHeight};
 
 use super::node_bytes::FromNodeBytes;
 
@@ -30,11 +30,25 @@ impl FetchedTransaction {
         Ok(Self { id, object })
     }
 
-    /// Returns the best-chain height of the transaction, or `None` for a mempool transaction.
-    /// The node gives the height -1 for a side chain. That is not the best chain, so the
-    /// result is also `None`.
-    pub(crate) fn height(&self) -> Option<block::Height> {
-        self.object.height().and_then(|height| u32::try_from(height).ok()).map(block::Height)
+    /// Returns the mined height classification, or `None` for a mempool transaction.
+    ///
+    /// A node height of `-1` identifies a transaction mined on a side chain (`MinedHeight::SideChain`)
+    /// rather than the best chain.
+    pub(crate) fn height(&self) -> Result<Option<MinedHeight>, BackendError> {
+        let Some(height) = self.object.height() else {
+            return Ok(None);
+        };
+        if height == -1 {
+            return Ok(Some(MinedHeight::SideChain));
+        }
+        u32::try_from(height).map(block::Height).map(MinedHeight::BestChain).map(Some).map_err(
+            |_| {
+                BackendError::Unexpected(format!(
+                    "remote zakura sent invalid transaction height {height} for {}",
+                    self.id
+                ))
+            },
+        )
     }
 
     /// Decodes the transaction. Its id must be the id of the request.

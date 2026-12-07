@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio_stream::StreamExt;
 use tonic::Status;
 use zakura_chain::block;
+use ztreamer_backend::BlockHandle;
 use ztreamer_chain::codec::{EncodedBlockRecord, ProtobufBlockRecord, StoredBlock};
 use ztreamer_index::index::IndexError;
 use ztreamer_protocol::{EncodedCompactBlock, proto};
@@ -20,14 +21,41 @@ use crate::project::{PoolSelection, add_transparent_txs, project_block};
 
 impl CompactService {
     /// Returns a decoded block, optionally projected to nullifiers.
+    ///
+    /// Per `service.proto`, full `GetBlock` responses include both legacy transparent and (when
+    /// enabled on the backend) post-quantum transparent inputs and outputs.
     pub async fn block(
         &self,
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<proto::CompactBlock, Status> {
-        let record = self.block_as::<ProtobufBlockRecord>(request).await?;
+        let (record, node_full) = self.block_with_handle::<ProtobufBlockRecord>(request).await?;
         let pools = PoolSelection::from_request(&[]).expect("empty pool selection is valid");
-        Ok(project_block(record.0, pools, nullifiers))
+        let mut projected = project_block(record.0, pools, nullifiers);
+        if !nullifiers {
+            let full = match node_full {
+                Some(handle) => Some(handle),
+                None => {
+                    let hash = block::Hash(
+                        projected
+                            .hash
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Status::internal("invalid compact block hash"))?,
+                    );
+                    self.backend.block(hash).await?
+                }
+            };
+            if let Some(full) = full {
+                add_transparent_txs(
+                    &mut projected,
+                    full.view().transactions(),
+                    true,
+                    self.backend.supports_pq_transparent(),
+                );
+            }
+        }
+        Ok(projected)
     }
 
     /// Answers `GetBlock`, or `GetBlockNullifiers` when `nullifiers` is set.
@@ -36,36 +64,36 @@ impl CompactService {
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<EncodedCompactBlock, Status> {
-        let block = self.block_as::<EncodedBlockRecord>(request).await?.block;
         if !nullifiers {
-            return Ok(block);
+            return self.block(request, false).await.map(Into::into);
         }
-        PoolSelection::from_request(&[])
+        let (block, _) = self.block_with_handle::<EncodedBlockRecord>(request).await?;
+        PoolSelection::from_nullifier_request(&[])
             .expect("empty pool selection is valid")
-            .project_encoded_block(&block, true)
+            .project_encoded_block(&block.block, true)
     }
 
-    /// The block that `request` names, as `T`.
+    /// The block that `request` names, as `T`, plus its full-block handle when fetched from the
+    /// node above the visible tip.
     ///
     /// A height above the visible tip comes from the node, as lightwalletd serves a block that
     /// is not in its cache. A stale head source does not stop this: the block comes from the
     /// best chain of the node, not from the head that the service follows. Every other request,
     /// a hash included, comes from the volatile head or the index.
-    async fn block_as<T: StoredBlock + Send + 'static>(
+    async fn block_with_handle<T: StoredBlock + Send + 'static>(
         &self,
         request: proto::BlockId,
-    ) -> Result<T, Status> {
+    ) -> Result<(T, Option<BlockHandle>), Status> {
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
         match BlockKey::try_from(request)? {
             BlockKey::Height(height)
                 if snapshot.visible_tip.is_none_or(|tip| height > tip.height) =>
             {
-                node_record(self.backend.as_ref(), height)
-                    .await
-                    .map(|record| T::from_record(&record))
+                let (record, handle) = node_record(self.backend.as_ref(), height).await?;
+                Ok((T::from_record(&record), Some(handle)))
             }
-            key => self.indexed_record_as(&snapshot, key).await,
+            key => Ok((self.indexed_record_as(&snapshot, key).await?, None)),
         }
     }
 
@@ -75,8 +103,8 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<EncodedCompactBlock>, Status> {
-        let pools = PoolSelection::from_request(&request.pool_types)?;
-        if pools.transparent {
+        let pools = self.range_pools(&request.pool_types, nullifiers)?;
+        if pools.transparent || pools.pq_transparent {
             return Ok(Box::pin(
                 self.range(request, nullifiers).await?.map(|block| block.map(Into::into)),
             ));
@@ -96,13 +124,13 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<proto::CompactBlock>, Status> {
-        let pools = PoolSelection::from_request(&request.pool_types)?;
+        let pools = self.range_pools(&request.pool_types, nullifiers)?;
         let blocks = self
             .range_as(request, move |record: ProtobufBlockRecord| {
                 Ok(project_block(record.0, pools, nullifiers))
             })
             .await?;
-        if !pools.transparent {
+        if !pools.transparent && !pools.pq_transparent {
             return Ok(blocks);
         }
         let backend = Arc::clone(&self.backend);
@@ -126,7 +154,12 @@ impl CompactService {
                             .block(hash)
                             .await?
                             .ok_or_else(|| reorganized(block.height as u32))?;
-                        add_transparent_txs(&mut block, full.view().transactions());
+                        add_transparent_txs(
+                            &mut block,
+                            full.view().transactions(),
+                            pools.transparent,
+                            pools.pq_transparent,
+                        );
                         Ok(block)
                     }
                 })
@@ -140,6 +173,20 @@ impl CompactService {
                     Some(block)
                 }),
         ))
+    }
+
+    fn range_pools(&self, pool_types: &[i32], nullifiers: bool) -> Result<PoolSelection, Status> {
+        let pools = if nullifiers {
+            PoolSelection::from_nullifier_request(pool_types)?
+        } else {
+            PoolSelection::from_request(pool_types)?
+        };
+        if pools.pq_transparent && !self.backend.supports_pq_transparent() {
+            return Err(Status::unimplemented(
+                "post-quantum transparent pool is not supported by this backend",
+            ));
+        }
+        Ok(pools)
     }
 
     async fn range_as<T: StoredBlock + Send + 'static, B: Send + 'static>(
@@ -241,11 +288,8 @@ impl CompactService {
                         return Some(Err(reorganized(first.height())));
                     }
                 }
-                cursor = (chunk_end != end).then_some(if ascending {
-                    chunk_end + 1
-                } else {
-                    chunk_end - 1
-                });
+                cursor = (chunk_end != end)
+                    .then(|| if ascending { chunk_end + 1 } else { chunk_end - 1 });
                 records = chunk.into_iter();
             }
         }))))

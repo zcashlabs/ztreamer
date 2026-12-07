@@ -3,7 +3,7 @@
 use blake2b_simd::{OUTBYTES, Params as Blake2bParams};
 use zakura_chain::parameters::Network;
 
-use super::{PQ_FORMAT_0, PQ_SCHEME_BONSAI, ParseTransparentAddressError, PqLock};
+use super::{PQ_FORMAT_0, ParseTransparentAddressError, PqLock};
 
 /// Bech32m checksum constant (BIP 350).
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
@@ -111,8 +111,8 @@ pub(crate) fn encode_pq_tu_canonical(hrp: &str, lock: PqLock) -> String {
 }
 
 const fn typecode_for_lock(lock: PqLock) -> u32 {
-    match (lock.format, lock.scheme) {
-        (PQ_FORMAT_0, PQ_SCHEME_BONSAI) => PQ_FORMAT_0_TYPECODE,
+    match lock.format {
+        PQ_FORMAT_0 => PQ_FORMAT_0_TYPECODE,
         _ => unreachable!(),
     }
 }

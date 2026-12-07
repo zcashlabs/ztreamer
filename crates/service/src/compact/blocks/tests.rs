@@ -360,8 +360,8 @@ fn at_height(height: u32) -> Request<proto::BlockId> {
 async fn block_above_the_tip_comes_from_the_node_as_the_index_serves_it() {
     let (chain, records, trees) = shielded_chain();
     let node = NodeBlocks::default().with_block(Arc::clone(&chain[5]), trees);
-    let ctx = EphemeralService::with_backend(&records[..5], None, node).await;
-    let indexed = EphemeralService::with_records(&records, None).await;
+    let ctx = EphemeralService::with_backend(&records[..5], None, node.clone()).await;
+    let indexed = EphemeralService::with_backend(&records, None, node).await;
 
     let block = ctx.service.get_block(at_height(5)).await.unwrap().into_inner();
     let expected = indexed.service.get_block(at_height(5)).await.unwrap().into_inner();

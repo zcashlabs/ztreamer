@@ -88,7 +88,7 @@ impl StateBackend for RemoteBackend {
         let Some(fetched) = self.fetch_transaction(hash).await? else {
             return Ok(None);
         };
-        let Some(height) = fetched.height() else {
+        let Some(height) = fetched.height()? else {
             return Ok(None);
         };
         let transaction = Arc::new(fetched.decode().await?);
@@ -208,10 +208,12 @@ impl StateBackend for RemoteBackend {
             GetAddressUtxosResponse::Utxos(utxos) => utxos,
             GetAddressUtxosResponse::UtxosAndChainInfo(object) => object.utxos().clone(),
         };
-        utxos
+        let mut parsed = utxos
             .iter()
             .map(|utxo| pq_addresses::indexed_coin(utxo, &self.network, &addresses))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        parsed.sort_by_key(|utxo| utxo.height);
+        Ok(parsed)
     }
 
     async fn mempool_transactions(&self) -> Result<Vec<UnminedTx>, BackendError> {
