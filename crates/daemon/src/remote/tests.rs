@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use http::StatusCode;
 use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 use tonic::transport::Server;
@@ -436,18 +437,24 @@ fn fast_node(mock: &MockNode) -> RemoteNode {
 fn waits_for_retryable_rpc_failures_then_succeeds() {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let long_warmup: &'static str = Box::leak("w".repeat(2048).into_boxed_str());
     let ((info, seen_len), lines) = capture_spans(|| {
         runtime.block_on(async {
             let chain = MockChain::new(&chain(10));
-            // `fast_node` makes 2 attempts per outer poll:
-            // - polls 1 & 2 (requests 0..4): ConnectionClosed (same state -> warn once, then debug)
-            // - poll 3 (requests 4..6): HTTP 503 (state change -> warn once)
-            // - poll 4 (requests 6..8): Timeout (state change -> warn once)
-            // - poll 5 (request 8): success
+            // `fast_node` makes 2 attempts per outer poll. Alternating failure kinds and warm-up
+            // with an oversized message must still emit at most one warn and one info event, each
+            // with a bounded error field:
+            // - poll 1 (requests 0..2): ConnectionClosed -> warn once
+            // - poll 2 (requests 2..4): IN_WARMUP (oversized) -> info once (truncated)
+            // - poll 3 (requests 4..6): HTTP 503 -> debug
+            // - poll 4 (requests 6..8): IN_WARMUP (oversized) -> debug (truncated)
+            // - poll 5 (requests 8..10): Timeout -> debug
+            // - poll 6 (request 10): success
             let mock = MockNode::start(move |n, request| match n {
-                0..4 => Reply::Close,
+                0..2 => Reply::Close,
+                2..4 | 6..8 => Reply::Error { code: RpcCode::IN_WARMUP, message: long_warmup },
                 4..6 => Reply::Status { status: StatusCode::SERVICE_UNAVAILABLE, body: "busy" },
-                6..8 => Reply::Delay(Duration::from_millis(200), Box::new(Reply::Close)),
+                8..10 => Reply::Delay(Duration::from_millis(200), Box::new(Reply::Close)),
                 _ => chain.reply(request),
             })
             .await;
@@ -467,21 +474,39 @@ fn waits_for_retryable_rpc_failures_then_succeeds() {
 
     let ControlFlow::Continue(info) = info else { panic!("no shutdown was sent") };
     assert_eq!(info.blocks(), Height(10));
-    assert_eq!(seen_len, 9);
+    assert_eq!(seen_len, 11);
 
-    let under_test = |message: &str| {
-        lines
-            .iter()
-            .filter(|line| line["fields"]["message"] == message)
-            .filter(|line| {
-                line["spans"].as_array().is_some_and(|spans| {
-                    spans.iter().any(|s| s["name"] == "test.retryable_readiness")
-                })
-            })
-            .count()
+    let test_events: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            line["spans"]
+                .as_array()
+                .is_some_and(|spans| spans.iter().any(|s| s["name"] == "test.retryable_readiness"))
+        })
+        .collect();
+    let readiness_messages = [
+        "remote zakura call failed transiently; retrying",
+        "waiting for remote zakura to end its warm-up",
+        "remote zakura is still not ready",
+        "remote zakura is still in warm-up",
+    ];
+    let count = |message: &str| {
+        test_events.iter().filter(|line| line["fields"]["message"] == message).count()
     };
-    assert_eq!(under_test("remote zakura call failed transiently; retrying"), 3);
-    assert_eq!(under_test("remote zakura call still failing transiently"), 1);
+    assert_eq!(count("remote zakura call failed transiently; retrying"), 1);
+    assert_eq!(count("waiting for remote zakura to end its warm-up"), 1);
+    assert_eq!(count("remote zakura is still not ready"), 2);
+    assert_eq!(count("remote zakura is still in warm-up"), 1);
+    for event in test_events.iter().filter(|line| {
+        line["fields"]["message"].as_str().is_some_and(|m| readiness_messages.contains(&m))
+    }) {
+        let error = event["fields"]["error"].as_str().expect("readiness event logs error");
+        assert!(
+            error.len() <= MAX_LOG_ERROR_BYTES,
+            "logged error exceeded {MAX_LOG_ERROR_BYTES} bytes: {}",
+            error.len()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -671,88 +696,22 @@ async fn shutdown_stops_readiness_polling_on_retryable_failures() {
 }
 
 #[test]
-fn wait_state_classifies_retryable_and_non_retryable_errors() {
-    assert_eq!(
-        WaitState::from_error(&RpcError::Rpc {
-            method: "getblockchaininfo".into(),
-            code: RpcCode::IN_WARMUP,
-            message: "warming up".into(),
-        }),
-        Some(WaitState::WarmUp)
-    );
-    assert_eq!(
-        WaitState::from_error(&RpcError::ConnectionClosed {
-            method: "getblockchaininfo".into(),
-            hint: "closed",
-        }),
-        Some(WaitState::ConnectionClosed)
-    );
-    assert_eq!(
-        WaitState::from_error(&RpcError::Timeout {
-            method: "getblockchaininfo".into(),
-            timeout: Duration::from_secs(15),
-        }),
-        Some(WaitState::Timeout)
-    );
-    for status in [
-        StatusCode::TOO_MANY_REQUESTS,
-        StatusCode::BAD_GATEWAY,
-        StatusCode::SERVICE_UNAVAILABLE,
-        StatusCode::GATEWAY_TIMEOUT,
-    ] {
-        assert_eq!(
-            WaitState::from_error(&RpcError::Http {
-                method: "getblockchaininfo".into(),
-                status,
-                body: String::new(),
-            }),
-            Some(WaitState::Http(status))
-        );
-    }
-    assert_eq!(
-        WaitState::from_error(&RpcError::Transport {
-            method: "getblockchaininfo".into(),
-            source: Box::new(std::io::Error::other("read reset")),
-        }),
-        Some(WaitState::Transport)
-    );
+fn short_error_truncates_oversized_messages_on_utf8_boundary() {
+    let short = RpcError::Rpc {
+        method: "getblockchaininfo".into(),
+        code: RpcCode::IN_WARMUP,
+        message: "Loading block index...".into(),
+    };
+    assert_eq!(ShortError(&short).to_string(), short.to_string());
 
-    assert_eq!(
-        WaitState::from_error(&RpcError::Unauthorized {
-            method: "getblockchaininfo".into(),
-            status: StatusCode::UNAUTHORIZED,
-        }),
-        None
-    );
-    assert_eq!(
-        WaitState::from_error(&RpcError::Http {
-            method: "getblockchaininfo".into(),
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            body: "boom".into(),
-        }),
-        None
-    );
-    assert_eq!(
-        WaitState::from_error(&RpcError::Rpc {
-            method: "getblockchaininfo".into(),
-            code: RpcCode::METHOD_NOT_FOUND,
-            message: "Method not found".into(),
-        }),
-        None
-    );
-    assert_eq!(
-        WaitState::from_error(&RpcError::Protocol {
-            method: "getblockchaininfo".into(),
-            detail: "bad json".into(),
-        }),
-        None
-    );
-    assert_eq!(
-        WaitState::from_error(&RpcError::Decode {
-            method: "getblockchaininfo".into(),
-            source: serde_json::from_str::<u32>("bad").unwrap_err(),
-        }),
-        None
-    );
-    assert_eq!(WaitState::from_error(&RpcError::Config("bad url".into())), None);
+    let long_utf8 = RpcError::Rpc {
+        method: "getblockchaininfo".into(),
+        code: RpcCode::IN_WARMUP,
+        message: "é".repeat(MAX_LOG_ERROR_BYTES),
+    };
+    let full = long_utf8.to_string();
+    let truncated = ShortError(&long_utf8).to_string();
+    assert!(full.len() > MAX_LOG_ERROR_BYTES);
+    assert!(truncated.len() <= MAX_LOG_ERROR_BYTES);
+    assert!(full.starts_with(&truncated));
 }
