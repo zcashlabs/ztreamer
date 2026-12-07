@@ -13,8 +13,8 @@ use zakura_chain::{
 };
 use zakura_state::{OutputLocation, ReadRequest, ReadResponse, ReadStateService};
 use ztreamer_backend::{
-    AddressUtxo, BackendError, BlockHandle, MinedTransaction, StandardFee, StateBackend,
-    Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, BackendError, BlockHandle, MinedHeight, MinedTransaction, StandardFee,
+    StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
 };
 
 use crate::{NodeClient, pq, submission::submission};
@@ -188,9 +188,10 @@ impl StateBackend for InProcessBackend {
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
         match self.read(ReadRequest::Transaction(hash)).await? {
-            ReadResponse::Transaction(Some(mined)) => {
-                Ok(Some(MinedTransaction { transaction: mined.tx, height: mined.height }))
-            }
+            ReadResponse::Transaction(Some(mined)) => Ok(Some(MinedTransaction {
+                transaction: mined.tx,
+                height: MinedHeight::BestChain(mined.height),
+            })),
             ReadResponse::Transaction(None) => Ok(None),
             _ => Err(unexpected("transaction")),
         }

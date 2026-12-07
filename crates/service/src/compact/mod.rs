@@ -226,7 +226,7 @@ impl CompactService {
             zcashd_subversion: self.node_version.subversion.clone(),
             upgrade_name: next_upgrade.map_or_else(String::new, |(_, upgrade)| upgrade.to_string()),
             upgrade_height: next_upgrade.map_or(0, |(height, _)| u64::from(height.0)),
-            lightwallet_protocol_version: "v0.6.0".to_owned(),
+            lightwallet_protocol_version: "v0.7.0-pq.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             ..Default::default()
         }
@@ -287,7 +287,7 @@ impl CompactService {
                         .transaction
                         .zcash_serialize_to_vec()
                         .map_err(|error| Status::internal(error.to_string()))?,
-                    height: u64::from(mined.height.0),
+                    height: mined.height.to_proto_height(),
                 })
             })
             .transpose()

@@ -135,6 +135,11 @@ impl CompactService {
         request: proto::GetMempoolTxRequest,
     ) -> Result<RpcStream<proto::CompactTx>, Status> {
         let pools = PoolSelection::from_mempool_request(&request.pool_types)?;
+        if pools.pq_transparent && !self.backend.supports_pq_transparent() {
+            return Err(Status::unimplemented(
+                "post-quantum transparent pool is not supported by this backend",
+            ));
+        }
         let tip = self.snapshots.borrow().visible_tip;
         let snapshot = self.mempool.snapshot(tip).await?;
         if snapshot.transactions.is_empty() {

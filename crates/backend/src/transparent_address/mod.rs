@@ -10,11 +10,15 @@ mod ua;
 
 use std::fmt;
 
-use zakura_chain::{parameters::Network, transparent};
+use zakura_chain::{
+    parameters::{Network, NetworkKind},
+    transparent,
+};
 
 /// Format 0 (32-byte SHA-256 script body commitment).
 const PQ_FORMAT_0: u8 = 0;
 /// Scheme 1 within format 0: Bonsai (ZPQ-SHA2-160).
+#[cfg(test)]
 const PQ_SCHEME_BONSAI: u8 = 1;
 
 /// A transparent address accepted by `CompactTxStreamer` address RPCs: either a legacy
@@ -38,13 +42,21 @@ impl TransparentAddress {
     /// Parses a legacy transparent address or a ZIP 316 Revision 2 single-PQ-receiver `tu`
     /// Unified Address for `network`.
     ///
-    /// Legacy addresses preserve Zakura's existing `transparent::Address::from_str` behavior.
+    /// Legacy addresses must match `network`'s kind (`Mainnet` vs `Testnet`/`Regtest`).
     /// PQ lookup strings must be at most 256 characters, carry the served network's canonical
     /// `tu` HRP, pass Bech32m / F4Jumble / 16-byte HRP-padding validation, contain exactly one
-    /// data item (a defined PQ receiver), and carry only valid expiry (`0xE0`/`0xE1`) or
-    /// SHOULD-understand (`0xC0..=0xDF`) metadata items.
+    /// format-0 PQ data item (preserving any 1-byte scheme), and carry only valid expiry
+    /// (`0xE0`/`0xE1`) or SHOULD-understand (`0xC0..=0xDF`) metadata items.
     pub fn parse(address: &str, network: &Network) -> Result<Self, ParseTransparentAddressError> {
         if let Ok(legacy) = address.parse::<transparent::Address>() {
+            let matches_network = matches!(
+                (legacy.network_kind(), network),
+                (NetworkKind::Mainnet, Network::Mainnet)
+                    | (NetworkKind::Testnet, Network::Testnet(_))
+            );
+            if !matches_network {
+                return Err(ParseTransparentAddressError::Invalid);
+            }
             return Ok(Self::Legacy(legacy));
         }
         if let Some((hrp, lock)) = ua::parse_pq_tu_lookup(address, network)? {
@@ -100,10 +112,11 @@ pub struct PqLock {
 }
 
 impl PqLock {
-    /// Constructs a [`PqLock`] if `(format, scheme)` names a defined parameter set.
+    /// Constructs a [`PqLock`] for format 0 with any one-byte signature scheme, returning `None`
+    /// for unsupported output formats.
     pub const fn new(format: u8, scheme: u8, commitment: [u8; 32]) -> Option<Self> {
-        match (format, scheme) {
-            (PQ_FORMAT_0, PQ_SCHEME_BONSAI) => Some(Self { format, scheme, commitment }),
+        match format {
+            PQ_FORMAT_0 => Some(Self { format, scheme, commitment }),
             _ => None,
         }
     }

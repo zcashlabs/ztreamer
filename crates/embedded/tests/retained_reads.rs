@@ -10,7 +10,7 @@ use zakura_chain::{
 };
 use zakura_state::{Config, Request};
 use zakura_test::vectors::{BLOCK_MAINNET_1_BYTES, BLOCK_MAINNET_GENESIS_BYTES};
-use ztreamer_backend::{BlockHandle, StateBackend, TransactionHandle};
+use ztreamer_backend::{BlockHandle, MinedHeight, StateBackend, TransactionHandle};
 use ztreamer_chain::types::RawIndexBlock;
 use ztreamer_embedded::InProcessBackend;
 
@@ -43,7 +43,7 @@ async fn reads_preserve_retained_payloads() {
     let retained_tx = mined.clone();
     drop(mined);
     drop(retained);
-    assert_eq!(retained_tx.height, Height(1));
+    assert_eq!(retained_tx.height, MinedHeight::BestChain(Height(1)));
     assert_eq!(
         retained_tx.transaction.zcash_serialize_to_vec().unwrap(),
         expected_tx.zcash_serialize_to_vec().unwrap()

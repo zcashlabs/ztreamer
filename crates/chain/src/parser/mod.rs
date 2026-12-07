@@ -19,7 +19,10 @@ const OVERWINTER_GROUP_ID: u32 = 0x03c4_8270;
 const SAPLING_GROUP_ID: u32 = 0x892f_2085;
 const V5_GROUP_ID: u32 = 0x26a7_270a;
 const V6_GROUP_ID: u32 = 0xd884_b698;
-const V7_GROUP_ID: u32 = 0xffff_fff7;
+/// ZIP 248 v7 version group ID (first 4 bytes of `SHA-256("zip248")`).
+const V7_GROUP_ID: u32 = 0x8787_a320;
+/// `zcash_protocol::constants::V7_VERSION_GROUP_ID` emitted by pinned `zakura-chain` v17.
+const ZAKURA_V7_GROUP_ID: u32 = 0xffff_fff7;
 
 /// Common v7 header fields after `V7_GROUP_ID`: `nConsensusBranchId` (4) + `nExpiryHeight` (4),
 /// matching Zakura's NU8 v7 codec (`nLockTime` lives in the transparent bundle).
@@ -282,7 +285,13 @@ fn parse_transaction_from(
             compact.ironwood_actions = reader.actions()?;
         }
         (7, true) => {
-            reader.version_group(V7_GROUP_ID)?;
+            let group = reader.u32()?;
+            if group != V7_GROUP_ID && group != ZAKURA_V7_GROUP_ID {
+                return Err(TransactionParseError::VersionGroup {
+                    actual: group,
+                    expected: V7_GROUP_ID,
+                });
+            }
             reader.skip(V7_HEADER_COMMON_BYTES)?;
             v7::parse_v7_bundles(reader, &mut compact)?;
         }

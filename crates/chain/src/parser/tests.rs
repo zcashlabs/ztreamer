@@ -14,14 +14,15 @@ use zakura_test::vectors::{
     BLOCK_MAINNET_949496_BYTES, BLOCK_MAINNET_1687106_BYTES, BLOCK_TESTNET_1842421_BYTES,
 };
 
-// Known-answer v7 vectors serialized by Zakura (`9dc9578e0`, `v7/tests/vectors.rs`).
+// Known-answer v7 vectors serialized by Zakura (`9dc9578e0`, `v7/tests/vectors.rs`), updated to
+// ZIP 248 `V7_GROUP_ID` (`0x8787_a320`).
 const ZAKURA_V7_COINBASE_HEX: &str = concat!(
-    "07000080f7ffffff9230e142c1c62d0002000070d0aff6ffffffff0100902f50090000000002000026000190",
+    "0700008020a387879230e142c1c62d0002000070d0aff6ffffffff0100902f50090000000002000026000190",
     "2f5009000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac000001000fc1c62d00902f",
     "50090000000000000000",
 );
 const ZAKURA_V7_SAPLING_HEX: &str = concat!(
-    "07000080f7ffffff9230e14200000000030000e00bf1ffffffffff020040420f00000000000500e0b1ffffff",
+    "0700008020a387879230e14200000000030000e00bf1ffffffffff020040420f00000000000500e0b1ffffff",
     "ffffff020000460002c0270900000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac60",
     "cc05000000000017a9141f202122232425262728292a2b2c2d2e2f3031328700000200c20253f428426ac6bc",
     "fa295c1e7ae66e7dc6632fc043db4af8013aecfcae5e0d54e2931503fd4666dad3d80d4af21b6439071e76f5",
@@ -278,6 +279,16 @@ fn v7_rejects_malformed_bundle_maps() {
             encode_v7_tx(&[], &[((4, 2), &[0x00])], &[((4, 2), &[0x01])]),
             "unsupported v7 shielded bundle variant",
         ),
+        (
+            "unsupported transparent variant",
+            encode_v7_tx(&[], &[((0, 1), &[0x00, 0x00])], &[]),
+            "unsupported v7 transparent or coinbase bundle variant",
+        ),
+        (
+            "unsupported coinbase variant",
+            encode_v7_tx(&[], &[((1, 1), &[0x00])], &[]),
+            "unsupported v7 transparent or coinbase bundle variant",
+        ),
     ];
 
     for (name, bytes, expected_reason) in invalid_cases {
@@ -295,6 +306,17 @@ fn v7_rejects_malformed_bundle_maps() {
         parse_transaction(&bad_group, txid, 0),
         Err(TransactionParseError::VersionGroup { actual: V6_GROUP_ID, expected: V7_GROUP_ID })
     ));
+
+    let mut other_bad = encode_v7_tx(&[], &[], &[]);
+    other_bad[4..8].copy_from_slice(&0x7461_6368_u32.to_le_bytes());
+    assert!(matches!(
+        parse_transaction(&other_bad, txid, 0),
+        Err(TransactionParseError::VersionGroup { actual: 0x7461_6368, expected: V7_GROUP_ID })
+    ));
+
+    let mut zakura_group = encode_v7_tx(&[], &[], &[]);
+    zakura_group[4..8].copy_from_slice(&ZAKURA_V7_GROUP_ID.to_le_bytes());
+    assert!(!parse_transaction(&zakura_group, txid, 0).unwrap().has_payload());
 }
 
 #[test]

@@ -168,7 +168,7 @@ impl RemoteBackend {
         let Some(fetched) = self.fetch_transaction(id).await? else {
             return Ok(None);
         };
-        if fetched.height().is_some() {
+        if fetched.height()?.is_some() {
             return Ok(None);
         }
         let unmined = UnminedTx::from(fetched.decode().await?);

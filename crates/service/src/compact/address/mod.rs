@@ -1,12 +1,12 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument;
-use zakura_chain::block;
+use zakura_chain::{block, serialization::ZcashSerialize as _};
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
@@ -27,44 +27,69 @@ impl CompactService {
             endpoint
                 .map(|block| {
                     u32::try_from(block.height)
-                        .map(|height| height.min(tip))
                         .map_err(|_| Status::invalid_argument("block height exceeds u32"))
                 })
                 .transpose()
         };
-        let mut start = endpoint(range.start)?.unwrap_or(0);
+        let start = endpoint(range.start)?.unwrap_or(0);
         let mut end = endpoint(range.end)?.unwrap_or(tip);
         if end == 0 {
             end = tip;
         }
         if start > end {
-            std::mem::swap(&mut start, &mut end);
+            return Err(Status::invalid_argument(format!(
+                "start height {start} exceeds end height {end}"
+            )));
         }
         let transactions = self
             .backend
             .address_transaction_ids(address, block::Height(start)..=block::Height(end))
             .await?;
 
-        let service = self.clone();
+        let backend = Arc::clone(&self.backend);
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
             for hash in transactions {
-                match service.mined_transaction(hash).await {
-                    Ok(Some(transaction)) => {
-                        if sender.send(Ok(transaction)).await.is_err() {
+                match backend.transaction(hash).await {
+                    Ok(Some(mined)) => {
+                        let Some(height) = mined.height.best_chain() else {
+                            let _ = sender
+                                .send(Err(Status::aborted(
+                                    "transaction moved to a side chain during request",
+                                )))
+                                .await;
+                            return;
+                        };
+                        if height.0 < start || height.0 > end {
+                            let _ = sender
+                                .send(Err(Status::aborted(format!(
+                                    "transaction height {} outside requested range [{start}, {end}]",
+                                    height.0
+                                ))))
+                                .await;
+                            return;
+                        }
+                        let raw = match mined.transaction.zcash_serialize_to_vec() {
+                            Ok(data) => proto::RawTransaction { data, height: u64::from(height.0) },
+                            Err(error) => {
+                                let _ = sender.send(Err(Status::internal(error.to_string()))).await;
+                                return;
+                            }
+                        };
+                        if sender.send(Ok(raw)).await.is_err() {
                             return;
                         }
                     }
                     Ok(None) => {
                         let _ = sender
-                            .send(Err(Status::unavailable(
-                                "Zakura address index referenced a missing transaction",
+                            .send(Err(Status::aborted(
+                                "Zakura address index referenced a transaction no longer in the best chain",
                             )))
                             .await;
                         return;
                     }
                     Err(error) => {
-                        let _ = sender.send(Err(error)).await;
+                        let _ = sender.send(Err(Status::from(error))).await;
                         return;
                     }
                 }
@@ -78,6 +103,12 @@ impl CompactService {
         &self,
         addresses: Vec<String>,
     ) -> Result<proto::Balance, Status> {
+        if addresses.len() > MAX_UTXO_ADDRESSES {
+            return Err(Status::invalid_argument(format!(
+                "too many addresses: {} exceeds {MAX_UTXO_ADDRESSES}",
+                addresses.len()
+            )));
+        }
         self.taddress_balance_parsed(self.parse_addresses(addresses)?).await
     }
 
@@ -117,7 +148,21 @@ impl CompactService {
         &self,
         addresses: impl IntoIterator<Item = String>,
     ) -> Result<HashSet<TransparentAddress>, Status> {
-        addresses.into_iter().map(|address| self.parse_address(&address)).collect()
+        let network = self.backend.network();
+        let mut parsed = HashSet::new();
+        let mut saw_pq = false;
+        for address in addresses {
+            let addr = TransparentAddress::parse(&address, &network)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            saw_pq |= addr.is_pq();
+            parsed.insert(addr);
+        }
+        if saw_pq && !self.backend.supports_pq_transparent() {
+            return Err(Status::unimplemented(
+                "post-quantum transparent addresses are not supported by this backend",
+            ));
+        }
+        Ok(parsed)
     }
 
     pub(crate) fn parse_address(&self, address: &str) -> Result<TransparentAddress, Status> {

@@ -49,7 +49,7 @@ pub trait StateBackend: Send + Sync + 'static {
         height: block::Height,
     ) -> Result<Option<BlockHandle>, BackendError>;
 
-    /// A mined transaction by id. `None` when it is not in the best chain.
+    /// A mined transaction by id. `None` when the node reports it in the mempool or cannot find it.
     async fn transaction(
         &self,
         hash: transaction::Hash,
@@ -134,13 +134,41 @@ pub trait StateBackend: Send + Sync + 'static {
 /// Completed note commitment subtrees of one pool, by subtree index.
 pub type Subtrees<Node> = BTreeMap<NoteCommitmentSubtreeIndex, NoteCommitmentSubtreeData<Node>>;
 
-/// A transaction in the best chain and the height it was mined at.
+/// A mined transaction and its block height classification.
 #[derive(Clone, Debug)]
 pub struct MinedTransaction {
     /// The transaction, retaining the embedded node's memory reservation while held.
     pub transaction: TransactionHandle,
-    /// The height of the block that holds it.
-    pub height: block::Height,
+    /// Whether the transaction is on the best chain or a non-best side chain.
+    pub height: MinedHeight,
+}
+
+/// Height classification of a mined transaction returned by [`StateBackend::transaction`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinedHeight {
+    /// Mined on the node's best chain at this height.
+    BestChain(block::Height),
+    /// Mined on a side chain rather than the best chain (`height == -1` in JSON-RPC).
+    SideChain,
+}
+
+impl MinedHeight {
+    /// Returns the best-chain block height, or `None` for a side-chain block.
+    pub const fn best_chain(self) -> Option<block::Height> {
+        match self {
+            Self::BestChain(height) => Some(height),
+            Self::SideChain => None,
+        }
+    }
+
+    /// Encodes the height as `RawTransaction.height` per `lightwallet-protocol`: non-negative
+    /// height on the best chain, or `u64::MAX` for a side chain.
+    pub const fn to_proto_height(self) -> u64 {
+        match self {
+            Self::BestChain(height) => height.0 as u64,
+            Self::SideChain => u64::MAX,
+        }
+    }
 }
 
 /// The three note commitment trees at one block. A tree is `None` when the pool was not active

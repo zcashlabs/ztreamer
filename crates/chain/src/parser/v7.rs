@@ -5,10 +5,9 @@
 //! structural map rules and extracts only the shielded wallet-scanning fields from the Sapling
 //! `(2, 0)`, Orchard `(3, 0)`, and Ironwood `(4, 0)` effecting bundles.
 //!
-//! Unknown variants of those three shielded pools fail closed so a future variant cannot silently
-//! drop commitments and corrupt pool tree sizes. Transparent bundles (including post-quantum
-//! transparent inputs and outputs, whether in bundle `(7, 0)` or inside `(0, 0)`), coinbase
-//! `(1, 0)`, and other unrecognised bundle types are skipped by their declared lengths.
+//! Unknown variants of transparent `(0)`, coinbase `(1)`, and the three shielded pools `(2..=4)`
+//! fail closed so a future variant cannot silently drop wallet-relevant data or corrupt pool tree
+//! sizes. Unrecognised bundle types are skipped by their declared lengths.
 //!
 //! This parser assumes upstream consensus validation for bundle-level semantics it does not inspect
 //! (such as value balance, shielded deltas without effects, authorizing payload contents, Orchard
@@ -22,6 +21,8 @@ use crate::{
 
 use super::{MAX_TRANSACTION_BYTES, TransactionParseError, reader::Reader};
 
+const BUNDLE_TYPE_TRANSPARENT: u32 = 0;
+const BUNDLE_TYPE_COINBASE: u32 = 1;
 const BUNDLE_TYPE_SAPLING: u32 = 2;
 const BUNDLE_TYPE_ORCHARD: u32 = 3;
 const BUNDLE_TYPE_IRONWOOD: u32 = 4;
@@ -55,8 +56,24 @@ pub(crate) fn parse_v7_bundles(
     check_variant_consistency(&deltas, &effects, &auths)?;
     check_auth_requires_effect(&effects, &auths)?;
 
+    for &((bundle_type, variant), offset) in &deltas {
+        if variant != BUNDLE_VARIANT_0 {
+            let reason = match bundle_type {
+                BUNDLE_TYPE_TRANSPARENT | BUNDLE_TYPE_COINBASE => {
+                    "unsupported v7 transparent or coinbase bundle variant"
+                }
+                BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD | BUNDLE_TYPE_IRONWOOD => {
+                    "unsupported v7 shielded bundle variant"
+                }
+                _ => continue,
+            };
+            return Err(TransactionParseError::InvalidV7Bundle { offset, reason });
+        }
+    }
+
     for entry in &effects {
         match entry.bundle {
+            (BUNDLE_TYPE_TRANSPARENT | BUNDLE_TYPE_COINBASE, BUNDLE_VARIANT_0) => {}
             (BUNDLE_TYPE_SAPLING, BUNDLE_VARIANT_0) => {
                 require_auth(&auths, entry.bundle, entry.offset)?;
                 (compact.sapling_spends, compact.sapling_outputs) =
@@ -71,6 +88,12 @@ pub(crate) fn parse_v7_bundles(
                 require_auth(&auths, entry.bundle, entry.offset)?;
                 compact.ironwood_actions =
                     parse_v7_orchard_effects(entry.payload, entry.offset, entry.payload_offset)?;
+            }
+            (BUNDLE_TYPE_TRANSPARENT | BUNDLE_TYPE_COINBASE, _) => {
+                return Err(TransactionParseError::InvalidV7Bundle {
+                    offset: entry.offset,
+                    reason: "unsupported v7 transparent or coinbase bundle variant",
+                });
             }
             (BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD | BUNDLE_TYPE_IRONWOOD, _) => {
                 return Err(TransactionParseError::InvalidV7Bundle {
