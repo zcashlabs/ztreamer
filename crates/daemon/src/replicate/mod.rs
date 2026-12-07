@@ -9,12 +9,13 @@
 //! - in [`Importer::run`], a manifest whose signature does not verify with the snapshot key, and
 //!   a manifest for another network or genesis block than the index.
 
-use std::{fmt, ops::ControlFlow, str::FromStr, sync::Arc};
+use std::{fmt, future::Future, ops::ControlFlow, str::FromStr, sync::Arc};
 
 use ed25519_zebra::VerificationKey;
 use eyre::{Result, WrapErr, ensure, eyre};
 use http::Uri;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use zakura_chain::{block::Height, parameters::Network};
 use zakura_rpc::client::GetBlockchainInfoResponse;
@@ -22,6 +23,7 @@ use ztreamer_import::{
     attest::JsonRpcAttestor,
     fetch::{FetchError, HttpSource, PeerSource, RangeSource},
     importer::{ImportConfig, ImportError, Importer, TrustedNode},
+    retry::StartupRetry,
     sample::{JsonRpcSampler, SamplePlan},
 };
 use ztreamer_index::index::range_meta::NodeId;
@@ -93,6 +95,8 @@ pub(crate) struct Replica {
     source: Option<ReplicaSource>,
     /// The key that signs the snapshots.
     key: VerificationKey,
+    /// Bounded exponential backoff for transient source failures on a fresh startup.
+    startup_retry: StartupRetry,
 }
 
 impl Replica {
@@ -102,7 +106,7 @@ impl Replica {
         let key = key.unwrap_or_else(|| {
             VerificationKey::try_from(SNAPSHOT_PUBKEY).expect("the built-in key is valid")
         });
-        Self { source, key }
+        Self { source, key, startup_retry: StartupRetry::default() }
     }
 
     /// Imports the epochs of the manifest above the sealed tip of the index of `stage`, checked
@@ -113,10 +117,12 @@ impl Replica {
     /// The refusals of the module docs come first. When neither `--replicate-from` nor a
     /// published snapshot exists, the import is skipped if the node retains the blocks above the
     /// durable tip. An index that is sealed at or above the manifest needs no import. The import
-    /// starts at the sealed tip, also inside an epoch of the manifest. When the index has a sealed
-    /// tip and the source is out of reach, the daemon continues without the import. Each other
-    /// import error stops the daemon. On shutdown, the import completes the epoch that it
-    /// installs, and stops.
+    /// starts at the sealed tip, also inside an epoch of the manifest. On a fresh startup (no
+    /// sealed tip), retryable connection and manifest errors are retried with bounded exponential
+    /// backoff ([`StartupRetry`]) while observing shutdown. When the index has a sealed tip and
+    /// the source is out of reach, the daemon continues without the import. Each other import
+    /// error stops the daemon. On shutdown, the import stops waiting or completes the epoch that
+    /// it installs, and stops.
     pub(crate) async fn import(
         &self,
         client: &ZakuraClient,
@@ -166,11 +172,13 @@ impl Replica {
             first.0 - 1
         );
 
-        let ranges = match source.connect(self.key).await {
-            Err(error) if sealed.is_some() && out_of_reach(&error) => {
-                return Ok(skip_import(&source, error));
-            }
-            ranges => ranges.wrap_err_with(|| format!("connect to {source}"))?,
+        let ranges = match self
+            .connect_with_retry(&source, sealed, shutdown, || source.connect(self.key))
+            .await?
+        {
+            ControlFlow::Continue(Some(ranges)) => ranges,
+            ControlFlow::Continue(None) => return Ok(ControlFlow::Continue(())),
+            ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
         };
         let node = TrustedNode {
             attestor: Arc::new(JsonRpcAttestor::new(client.clone())),
@@ -194,7 +202,9 @@ impl Replica {
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
         );
-        let importer = Importer::new(ranges, node, Arc::clone(index), config).run(stopped);
+        let importer = Importer::new(ranges, node, Arc::clone(index), config)
+            .with_startup_retry(self.startup_retry)
+            .run(stopped);
         let mut import = tokio::spawn(importer.instrument(span.clone()));
         let result = tokio::select! {
             result = &mut import => result,
@@ -210,8 +220,9 @@ impl Replica {
                 info!(index, manifest, "the index needs no import");
                 return Ok(ControlFlow::Continue(()));
             }
-            Err(ImportError::Fetch(error)) if sealed.is_some() && out_of_reach(&error) => {
-                return Ok(skip_import(&source, error));
+            Err(ImportError::Fetch(error)) if sealed.is_some() && error.is_out_of_reach() => {
+                skip_import(&source, error);
+                return Ok(ControlFlow::Continue(()));
             }
             // The blocking pool stopped: the runtime stops, as after `report.stopped`.
             Err(error @ ImportError::Cancelled(_)) => {
@@ -228,26 +239,40 @@ impl Replica {
         info!(?report, "import complete");
         Ok(if report.stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
     }
-}
 
-/// Returns `true` when `error` tells that the source is out of reach: the connection or the
-/// transfer failed. An HTTP status, or a wrong manifest, signature or blob, is not one.
-const fn out_of_reach(error: &FetchError) -> bool {
-    matches!(
-        error,
-        FetchError::Http { .. }
-            | FetchError::Body(_)
-            | FetchError::Connect(_)
-            | FetchError::Grpc(_)
-            | FetchError::Stalled
-    )
+    /// Connects to `source` via `connect`, retrying retryable errors under [`Self::startup_retry`]
+    /// on a fresh startup (`sealed.is_none()`) while observing `shutdown`.
+    ///
+    /// Returns `Ok(ControlFlow::Break(()))` on shutdown, or `Ok(ControlFlow::Continue(None))`
+    /// when `sealed.is_some()` and the source is out of reach (so the caller skips the import).
+    async fn connect_with_retry<F, Fut>(
+        &self,
+        source: &ReplicaSource,
+        sealed: Option<u32>,
+        shutdown: &CancellationToken,
+        connect: F,
+    ) -> Result<ControlFlow<(), Option<Box<dyn RangeSource>>>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Box<dyn RangeSource>, FetchError>>,
+    {
+        let retry = if sealed.is_none() { self.startup_retry } else { StartupRetry::NONE };
+        match retry.run("connect", shutdown.cancelled(), connect).await {
+            Ok(Some(ranges)) => Ok(ControlFlow::Continue(Some(ranges))),
+            Ok(None) => Ok(ControlFlow::Break(())),
+            Err(error) if sealed.is_some() && error.is_out_of_reach() => {
+                skip_import(source, error);
+                Ok(ControlFlow::Continue(None))
+            }
+            Err(error) => Err(error).wrap_err_with(|| format!("connect to {source}")),
+        }
+    }
 }
 
 /// Logs that the daemon continues from the sealed tip of the index without `source`.
-fn skip_import(source: &ReplicaSource, error: FetchError) -> ControlFlow<()> {
+fn skip_import(source: &ReplicaSource, error: FetchError) {
     let error = eyre::Report::new(error);
     warn!(%source, error = %format_args!("{error:#}"), "source out of reach; skipping the import");
-    ControlFlow::Continue(())
 }
 
 #[cfg(test)]

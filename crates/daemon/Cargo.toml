@@ -58,7 +58,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "net"] }
+tokio = { version = "1", features = ["fs", "net", "test-util"] }
 tokio-stream = "0.1"
 zakura-network.workspace = true
 zakura-state = { workspace = true, features = ["indexer"] }
