@@ -271,6 +271,80 @@ async fn mutable_block_append_without_new_sealed_range_returns_covered_plan() {
     assert_eq!(filler.pass(Some(covered)).await.unwrap(), appended.generation());
 }
 
+/// A deep reorg that replaces the prefix after `Slot::scan` and before `fill` must not let the
+/// pass write a later range using the old chain's cached epoch state; the pass aborts and the
+/// next pass fills all ranges consistently from the replacement chain.
+#[tokio::test]
+async fn deep_reorg_after_scan_aborts_stale_fill_before_writing_later_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Network::Mainnet;
+    let index = open_mainnet(&dir);
+    let records = empty_records(3_010);
+    let first = ztreamer_index::test_utils::populate(&index, &records[..2_010], Some(1_999));
+
+    let filler = filler(&index).await;
+    let covered = filler.pass(None).await.unwrap();
+    assert_eq!(covered, first.generation());
+
+    // Seal range 2,000 without filling its metadata yet, then capture the scan plan.
+    let sealed = ztreamer_index::test_utils::populate(&index, &records[2_010..], Some(2_999));
+    let PassPlan::Fill { sealed_through, slots, .. } =
+        PassPlan::read(&index, Some(covered)).unwrap()
+    else {
+        panic!("expected a fill plan for missing range 2,000");
+    };
+
+    // Before `fill_missing` executes, a deep reorg replaces 0..=2,999 and drops prefix metadata.
+    let common = BlockId::new(500, records[500].hash);
+    let replacement = branch_records(common, 501..=3_009);
+    let reorged =
+        index.replace_deep_suffix(sealed.generation(), common, replacement, Some(2_999)).unwrap();
+    assert_eq!(reorged.sealed_through(), Some(2_999));
+
+    let error = filler.fill_missing(sealed_through, slots, false).await.unwrap_err();
+    assert!(matches!(error, FillError::Replaced { start: 2_000 }), "{error:?}");
+    assert_eq!(index.latest().unwrap().range_meta(2_000).unwrap(), None);
+
+    // The subsequent pass sees the new generation and refills 0..=2,999 consistently.
+    let next_covered = filler.pass(Some(covered)).await.unwrap();
+    assert_eq!(next_covered, reorged.generation());
+    assert_eq!(index.latest().unwrap().range_meta_filled_through().unwrap(), Some(2_999));
+
+    let out = tempfile::tempdir().unwrap();
+    let now = DateTime::from_timestamp(1_792_972_800, 0).unwrap();
+    let writer = SnapshotWriter::new(out.path(), SigningKey::from_bytes(&[7; 32]));
+    let report = SnapshotExport::run(&index, &network, now, &writer).unwrap();
+    assert_eq!((report.ranges, report.written, report.missing_rows), (3, 3, 0));
+}
+
+/// If a later range already has a row whose `epoch_end` disagrees with the epoch rule, a fill
+/// pass rewrites it instead of skipping it.
+#[tokio::test]
+async fn fill_pass_repairs_existing_row_with_mismatched_epoch_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Network::Mainnet;
+    let index = open_mainnet(&dir);
+    let records = empty_records(3_010);
+    ztreamer_index::test_utils::populate(&index, &records, Some(2_999));
+
+    let filler = filler(&index).await;
+    filler.pass(None).await.unwrap();
+
+    // Flip `epoch_end` on range 2,000 so it disagrees with the rule (`false` for 3 empty ranges).
+    let mut bad = range_meta_row(&index, 2_000);
+    bad.entry.epoch_end = true;
+    index.put_range_meta(2_000, &bad).unwrap();
+
+    filler.pass(None).await.unwrap();
+    assert!(!range_meta_row(&index, 2_000).entry.epoch_end);
+
+    let out = tempfile::tempdir().unwrap();
+    let now = DateTime::from_timestamp(1_792_972_800, 0).unwrap();
+    let writer = SnapshotWriter::new(out.path(), SigningKey::from_bytes(&[7; 32]));
+    let report = SnapshotExport::run(&index, &network, now, &writer).unwrap();
+    assert_eq!((report.ranges, report.written, report.missing_rows), (3, 3, 0));
+}
+
 #[test]
 fn an_epoch_closes_at_one_million_commitments() {
     let sizes = |sapling, orchard| TreeSizes { sapling, orchard, ironwood: 0 };

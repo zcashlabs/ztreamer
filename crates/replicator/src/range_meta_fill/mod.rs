@@ -191,15 +191,20 @@ impl RangeMetaFiller {
         }
 
         let mut epoch = Epoch::default();
+        let mut previous_end_hash = None;
         let mut filled = 0;
         for slot in slots {
-            if let Some((epoch_end, end_tree_sizes)) = slot.row {
-                epoch.advance(epoch_end, end_tree_sizes);
+            if let Some(row) = slot.row
+                && row.epoch_end == epoch.closes_at(row.end_tree_sizes)
+            {
+                epoch.advance(row.epoch_end, row.end_tree_sizes);
+                previous_end_hash = Some(row.end_hash);
                 continue;
             }
-            let meta = self.fill(slot.start, epoch).await?;
+            let meta = self.fill(slot.start, epoch, previous_end_hash).await?;
             epoch.advance(meta.entry.epoch_end, meta.entry.end_tree_sizes);
-            pending -= 1;
+            previous_end_hash = Some(meta.entry.end_hash);
+            pending = pending.saturating_sub(1);
             filled += 1;
             Span::current().record("filled", filled);
             if filled % LOG_EVERY == 0 {
@@ -210,15 +215,22 @@ impl RangeMetaFiller {
         Ok(())
     }
 
-    /// Builds and writes the row of the range at `start`. `epoch` is the epoch state before it.
+    /// Builds and writes the row of the range at `start`. `epoch` is the epoch state before it,
+    /// and `previous_end_hash` is the end hash of the preceding range (or `None` for range 0).
     #[tracing::instrument(
         name = "replicator.fill_range",
         level = "debug",
         skip_all,
         fields(start_height = start)
     )]
-    async fn fill(&self, start: u32, epoch: Epoch) -> Result<RangeMeta, FillError> {
-        let read = self.blocking(move |index| RangeRead::read(index, start)).await?;
+    async fn fill(
+        &self,
+        start: u32,
+        epoch: Epoch,
+        previous_end_hash: Option<block::Hash>,
+    ) -> Result<RangeMeta, FillError> {
+        let read =
+            self.blocking(move |index| RangeRead::read(index, start, previous_end_hash)).await?;
         let end = &read.last;
         let trees = self.backend.tree_state(end.hash).await?;
         let subtree_roots = self.subtree_roots(&read).await?;
@@ -327,8 +339,8 @@ impl PassPlan {
 struct Slot {
     /// The first height of the range.
     start: u32,
-    /// `epoch_end` and `end_tree_sizes` of the range's row, or `None` when it has no row.
-    row: Option<(bool, TreeSizes)>,
+    /// Summary of the range's existing row, or `None` when it has no row.
+    row: Option<SlotRow>,
 }
 
 impl Slot {
@@ -343,17 +355,27 @@ impl Slot {
         (0..=sealed_through)
             .step_by(RANGE_SIZE as usize)
             .map(|start| {
-                let row = index_snapshot
-                    .range_meta(start)?
-                    .map(|meta| (meta.entry.epoch_end, meta.entry.end_tree_sizes));
+                let row = index_snapshot.range_meta(start)?.map(|meta| SlotRow {
+                    epoch_end: meta.entry.epoch_end,
+                    end_tree_sizes: meta.entry.end_tree_sizes,
+                    end_hash: meta.entry.end_hash,
+                });
                 Ok(Self { start, row })
             })
             .collect()
     }
 }
 
-/// What the index gives for the row of one range. The last record and the digest come from the
-/// same blob read.
+/// The fields of an existing `range_meta` row that a fill pass needs.
+#[derive(Clone, Copy, Debug)]
+struct SlotRow {
+    epoch_end: bool,
+    end_tree_sizes: TreeSizes,
+    end_hash: block::Hash,
+}
+
+/// What the index gives for the row of one range. The last record, predecessor check, and digest
+/// come from the same snapshot.
 struct RangeRead {
     start: u32,
     /// The tree sizes before the first block of the range.
@@ -364,14 +386,30 @@ struct RangeRead {
 }
 
 impl RangeRead {
-    fn read(index: &Index, start: u32) -> Result<Self, FillError> {
-        let blob = index.latest()?.sealed_range(start)?.ok_or(FillError::Replaced { start })?;
+    fn read(
+        index: &Index,
+        start: u32,
+        previous_end_hash: Option<block::Hash>,
+    ) -> Result<Self, FillError> {
+        let snapshot = index.latest()?;
+        let blob = snapshot.sealed_range(start)?.ok_or(FillError::Replaced { start })?;
         let last = decode_range_record(&blob, RANGE_SIZE as usize - 1)?;
-        let start_tree_sizes = start
-            .checked_sub(1)
-            .map(|height| Self::record(index, height))
-            .transpose()?
-            .map_or(TreeSizes::default(), |record| record.end_tree_sizes);
+        let start_tree_sizes = match start.checked_sub(1) {
+            Some(previous_height) => {
+                // If a deep reorg replaced any range below `start` after `Slot::scan`, its
+                // metadata was deleted (or the predecessor block hash changed). Abort this pass
+                // so the next pass rescans from the first missing range with fresh epoch state.
+                if snapshot.range_meta_filled_through()? < Some(previous_height) {
+                    return Err(FillError::Replaced { start });
+                }
+                let previous: CompactBlockRecord = snapshot.block(previous_height)?;
+                if previous_end_hash != Some(previous.hash) {
+                    return Err(FillError::Replaced { start });
+                }
+                previous.end_tree_sizes
+            }
+            None => TreeSizes::default(),
+        };
         Ok(Self {
             start,
             start_tree_sizes,
@@ -379,11 +417,6 @@ impl RangeRead {
             blob_digest: BlobDigest::hash(&blob),
             blob_len: blob.len() as u64,
         })
-    }
-
-    /// The record at `height` in the current generation.
-    fn record(index: &Index, height: u32) -> Result<CompactBlockRecord, FillError> {
-        Ok(index.latest()?.block(height)?)
     }
 }
 
