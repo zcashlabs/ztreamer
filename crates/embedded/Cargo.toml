@@ -32,6 +32,7 @@ ztreamer-service = { path = "../service", version = "0.3.0" }
 ztreamer-sync = { path = "../sync", version = "0.3.0" }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 tokio-stream = "0.1"
