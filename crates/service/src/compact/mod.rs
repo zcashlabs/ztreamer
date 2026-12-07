@@ -27,7 +27,7 @@ mod tree;
 
 pub use range_limit::{DEFAULT_MAX_CONCURRENT_RANGES, RANGE_ADMISSION_TIMEOUT};
 
-use self::{range_limit::RangeLimit, tree::SubtreeRootCache};
+use self::{mempool::MempoolCache, range_limit::RangeLimit, tree::SubtreeRootCache};
 
 /// The node version that `GetLightdInfo` reports.
 ///
@@ -50,6 +50,7 @@ pub struct CompactService {
     node_version: Arc<NodeVersion>,
     range_streams: RangeLimit,
     subtree_roots: Arc<SubtreeRootCache>,
+    mempool: Arc<MempoolCache>,
     ping_enabled: bool,
 }
 
@@ -72,14 +73,17 @@ impl CompactService {
         backend: impl StateBackend,
     ) -> Self {
         let chain_name = chain_name.into();
+        let backend: Arc<dyn StateBackend> = Arc::new(backend);
+        let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend)));
         Self {
             index,
             snapshots,
             chain_name,
-            backend: Arc::new(backend),
+            backend,
             node_version: Arc::default(),
             range_streams: RangeLimit::default(),
             subtree_roots: Arc::default(),
+            mempool,
             ping_enabled: false,
         }
     }
@@ -239,20 +243,11 @@ impl CompactService {
             return Ok(transaction);
         }
 
-        // todo(@distractedm1nd): this sucks and should be replaced with a direct mempool query
-        self.backend
-            .mempool_transactions()
-            .await?
-            .into_iter()
-            .find(|transaction| transaction.id().mined_id() == hash)
-            .map(|transaction| {
-                transaction
-                    .transaction()
-                    .zcash_serialize_to_vec()
-                    .map(|data| proto::RawTransaction { data, height: 0 })
-                    .map_err(|error| Status::internal(error.to_string()))
-            })
-            .transpose()?
+        let tip = self.snapshots.borrow().visible_tip;
+        let mempool = self.mempool.snapshot(tip).await?;
+        mempool
+            .get(&hash)
+            .map(|data| proto::RawTransaction { data: data.to_vec(), height: 0 })
             .ok_or_else(|| Status::not_found("transaction not found"))
     }
 

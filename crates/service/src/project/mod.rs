@@ -215,8 +215,25 @@ pub(crate) fn add_transparent_txs<'a>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compact_mempool_txs(
     transactions: &[(Vec<u8>, transaction::Hash)],
+    pools: PoolSelection,
+    exclude_txid_suffixes: &[Vec<u8>],
+) -> Result<Vec<proto::CompactTx>, Status> {
+    compact_mempool_tx_bytes(transactions, pools, exclude_txid_suffixes)
+}
+
+pub(crate) fn compact_mempool_tx_slices(
+    transactions: &[(&[u8], transaction::Hash)],
+    pools: PoolSelection,
+    exclude_txid_suffixes: &[Vec<u8>],
+) -> Result<Vec<proto::CompactTx>, Status> {
+    compact_mempool_tx_bytes(transactions, pools, exclude_txid_suffixes)
+}
+
+fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
+    transactions: &[(B, transaction::Hash)],
     pools: PoolSelection,
     exclude_txid_suffixes: &[Vec<u8>],
 ) -> Result<Vec<proto::CompactTx>, Status> {
@@ -227,12 +244,13 @@ pub(crate) fn compact_mempool_txs(
         if excluded.contains(txid) {
             continue;
         }
+        let bytes = bytes.as_ref();
         let transaction = parse_transaction(bytes, *txid, 0).map_err(|error| {
             Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
         })?;
         let mut compact_tx = convert_transaction(&transaction, pools);
         if pools.transparent {
-            let transaction = transaction::Transaction::zcash_deserialize(bytes.as_slice())
+            let transaction = transaction::Transaction::zcash_deserialize(bytes)
                 .map_err(|error| Status::internal(error.to_string()))?;
             let (vin, vout) = legacy_transparent_io(&transaction);
             if !vin.is_empty() || !vout.is_empty() {
