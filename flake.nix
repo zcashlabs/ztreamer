@@ -18,13 +18,13 @@
       packages = eachSystem (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "ztreamerd";
-          version = "0.3.0";
+          version = "0.4.0-nu8.0";
           src = pkgs.lib.cleanSource ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "zakura-1.9.0" = "sha256-uWY01iIwxqG7kSgKvVAW2sO/rxedUGJ/lnS5FkRAyss=";
-              "zakura-address-7.0.0-alpha.5" = "sha256-9ynY2RT5wTdqWn/F2iheIz/fN2oxYJVkwPlqNWpSp5Y=";
+              "zakura-1.9.0" = "sha256-Ql1uQdnDpQ7t7DkqbE04MtBRZIibeIOrj9jFrhUD8Bs=";
+              "zakura-address-7.0.0-alpha.5" = "sha256-z9GIxsAYbwHI1ioaYE1xrvOWjbYl+amCH5+AWDHvXSA=";
             };
           };
           nativeBuildInputs = with pkgs; [
