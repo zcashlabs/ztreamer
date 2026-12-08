@@ -238,6 +238,7 @@ fn parse_transaction_from(
     let mut compact = CompactTransaction {
         index,
         txid,
+        fee: 0,
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),

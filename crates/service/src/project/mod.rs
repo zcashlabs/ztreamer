@@ -12,7 +12,7 @@ use zakura_chain::{
 use ztreamer_chain::{
     codec::CodecError,
     parser::parse_transaction,
-    types::{CompactShieldedAction, CompactTransaction},
+    types::{CompactShieldedAction, CompactTransaction, v7_compact_fee},
 };
 use ztreamer_index::index::IndexError;
 use ztreamer_protocol::{EncodedCompactBlock, proto};
@@ -199,17 +199,31 @@ pub(crate) fn add_transparent_txs<'a>(
         if vin.is_empty() && vout.is_empty() {
             continue;
         }
+        let fee = match tx {
+            transaction::Transaction::V7 { v7_fields, .. } => {
+                v7_compact_fee(i64::from(v7_fields.value_deltas.fee), tx.is_coinbase())
+            }
+            _ => 0,
+        };
         let index = index as u64;
         let position = match block.vtx.binary_search_by_key(&index, |tx| tx.index) {
             Ok(position) => position,
             Err(position) => {
                 block.vtx.insert(
                     position,
-                    proto::CompactTx { index, txid: tx.hash().0.to_vec(), ..Default::default() },
+                    proto::CompactTx {
+                        index,
+                        txid: tx.hash().0.to_vec(),
+                        fee,
+                        ..Default::default()
+                    },
                 );
                 position
             }
         };
+        if block.vtx[position].fee == 0 {
+            block.vtx[position].fee = fee;
+        }
         block.vtx[position].vin = vin;
         block.vtx[position].vout = vout;
     }
@@ -245,10 +259,10 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
             continue;
         }
         let bytes = bytes.as_ref();
-        let transaction = parse_transaction(bytes, *txid, 0).map_err(|error| {
+        let parsed = parse_transaction(bytes, *txid, 0).map_err(|error| {
             Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
         })?;
-        let mut compact_tx = convert_transaction(&transaction, pools);
+        let mut compact_tx = convert_transaction(&parsed, pools);
         if pools.transparent {
             let transaction = transaction::Transaction::zcash_deserialize(bytes)
                 .map_err(|error| Status::internal(error.to_string()))?;
@@ -256,6 +270,7 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
             if !vin.is_empty() || !vout.is_empty() {
                 let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
                     txid: txid.0.to_vec(),
+                    fee: parsed.fee,
                     ..Default::default()
                 });
                 compact_tx.vin = vin;
@@ -359,7 +374,7 @@ fn convert_transaction(
     .then(|| proto::CompactTx {
         index: transaction.index,
         txid: transaction.txid.0.to_vec(),
-        fee: 0,
+        fee: transaction.fee,
         spends,
         outputs,
         actions,

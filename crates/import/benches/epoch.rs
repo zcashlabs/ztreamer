@@ -49,6 +49,7 @@ fn peak_range() -> (ManifestEntry, Vec<u8>) {
             let transaction = CompactTransaction {
                 index: 1,
                 txid: zakura_chain::transaction::Hash(hash(height).0),
+                fee: 0,
                 sapling_spends: Vec::new(),
                 sapling_outputs: outputs,
                 orchard_actions: Vec::new(),

@@ -40,6 +40,7 @@ fn rejects_transactions_without_shielded_data() {
         transactions: vec![CompactTransaction {
             index: 0,
             txid: transaction::Hash([0; 32]),
+            fee: 0,
             sapling_spends: vec![],
             sapling_outputs: vec![],
             orchard_actions: vec![],
@@ -56,6 +57,7 @@ fn size_bound_covers_header_extremes_and_large_single_pool_transactions() {
             let tx = CompactTransaction {
                 index: u64::MAX,
                 txid: transaction::Hash([0; 32]),
+                fee: u32::MAX,
                 sapling_spends: if pool == 0 { vec![[0; 32]; count] } else { vec![] },
                 sapling_outputs: if pool == 1 {
                     vec![
@@ -99,6 +101,7 @@ fn block_and_range_round_trip() {
     let transaction = CompactTransaction {
         index: 2,
         txid: transaction::Hash([3; 32]),
+        fee: 20_000,
         sapling_spends: vec![[4; 32]],
         sapling_outputs: vec![CompactSaplingOutput {
             cmu: [5; 32],
@@ -203,6 +206,7 @@ fn shifted_keys_round_trip_and_other_lengths_are_refused() {
         transactions: vec![CompactTransaction {
             index: 0,
             txid: transaction::Hash([3; 32]),
+            fee: 0,
             sapling_spends: Vec::new(),
             sapling_outputs: Vec::new(),
             orchard_actions: vec![CompactShieldedAction {

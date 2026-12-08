@@ -125,10 +125,26 @@ pub struct CompactShieldedAction {
 pub struct CompactTransaction {
     pub index: u64,
     pub txid: transaction::Hash,
+    pub fee: u32,
     pub sapling_spends: Vec<Digest>,
     pub sapling_outputs: Vec<CompactSaplingOutput>,
     pub orchard_actions: Vec<CompactShieldedAction>,
     pub ironwood_actions: Vec<CompactShieldedAction>,
+}
+
+/// Converts a ZIP 248 v7 fee bundle delta (bundle type 5) into `CompactTx.fee`.
+///
+/// A non-coinbase v7 transaction records its fee as a negative delta; a coinbase transaction
+/// records the fees collected by the block and pays no fee. Deltas that are not negative or
+/// whose magnitude exceeds `u32::MAX` leave `fee` unset (`0`).
+pub const fn v7_compact_fee(fee_delta: i64, is_coinbase: bool) -> u32 {
+    if is_coinbase || fee_delta >= 0 {
+        return 0;
+    }
+    match fee_delta.checked_neg() {
+        Some(fee) if fee <= u32::MAX as i64 => fee as u32,
+        _ => 0,
+    }
 }
 
 impl CompactTransaction {

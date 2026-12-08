@@ -137,9 +137,11 @@ fn v7_matches_zakura_vectors_and_mixed_block_framing() {
     let coinbase_bytes = decode_hex(ZAKURA_V7_COINBASE_HEX);
     let coinbase = parse_transaction(&coinbase_bytes, transaction::Hash([1; 32]), 0).unwrap();
     assert!(!coinbase.has_payload());
+    assert_eq!(coinbase.fee, 0);
 
     let sapling_bytes = decode_hex(ZAKURA_V7_SAPLING_HEX);
     let sapling = parse_transaction(&sapling_bytes, transaction::Hash([2; 32]), 1).unwrap();
+    assert_eq!(sapling.fee, 20_000);
     assert_eq!(sapling.sapling_spends.len(), 2);
     assert!(sapling.sapling_outputs.is_empty());
     assert_eq!(sapling.sapling_spends[0], decode_digest(ZAKURA_V7_SAPLING_FIRST_NF));
@@ -176,6 +178,7 @@ fn v7_matches_zakura_vectors_and_mixed_block_framing() {
     let stored = parse_stored_block(42, hash, previous_hash, time, tx_list).unwrap();
     assert_eq!(parsed, stored);
     assert_eq!(parsed.transactions.iter().map(|tx| tx.index).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(parsed.transactions[0].fee, 20_000);
     assert_eq!(parsed.transactions[1], v5_expected);
     assert_eq!(parsed.transactions[2].sapling_spends, sapling_expected.sapling_spends);
     assert_eq!(parsed.transactions[2].sapling_outputs, sapling_expected.sapling_outputs);
@@ -278,6 +281,11 @@ fn v7_rejects_malformed_bundle_maps() {
             encode_v7_tx(&[], &[((4, 2), &[0x00])], &[((4, 2), &[0x01])]),
             "unsupported v7 shielded bundle variant",
         ),
+        (
+            "unsupported fee variant",
+            encode_v7_tx(&[((5, 1), -100)], &[], &[]),
+            "unsupported v7 fee bundle variant",
+        ),
     ];
 
     for (name, bytes, expected_reason) in invalid_cases {
@@ -372,6 +380,36 @@ fn v7_rejects_framing_bounds_and_reports_enclosing_offsets() {
         parse_transaction(&huge_id, txid, 0),
         Err(TransactionParseError::LengthLimit { offset: 18 })
     ));
+}
+
+#[test]
+fn v7_fee_extracts_negated_bundle_5_delta_and_leaves_coinbase_and_out_of_range_unset() {
+    let txid = transaction::Hash([0x33; 32]);
+
+    // Real Zakura v7 known-answer vectors: Sapling vector has fee delta -20_000, coinbase has 0.
+    assert_eq!(parse_transaction(&decode_hex(ZAKURA_V7_SAPLING_HEX), txid, 1).unwrap().fee, 20_000);
+    assert_eq!(parse_transaction(&decode_hex(ZAKURA_V7_COINBASE_HEX), txid, 0).unwrap().fee, 0);
+
+    // Non-coinbase negative fee deltas inside 1..=u32::MAX map to their negated value.
+    for fee in [1_u32, 2_500, 10_000, u32::MAX] {
+        let tx = encode_v7_tx(&[((0, 0), i64::from(fee)), ((5, 0), -i64::from(fee))], &[], &[]);
+        assert_eq!(parse_transaction(&tx, txid, 1).unwrap().fee, fee);
+    }
+
+    // Absent fee bundle leaves fee unset.
+    assert_eq!(parse_transaction(&encode_v7_tx(&[], &[], &[]), txid, 1).unwrap().fee, 0);
+
+    // Positive non-coinbase delta or magnitude exceeding u32::MAX leaves fee unset.
+    for delta in [100_i64, -i64::from(u32::MAX) - 1, -(1_i64 << 40) - 1_000, i64::MIN] {
+        let tx = encode_v7_tx(&[((5, 0), delta)], &[], &[]);
+        assert_eq!(parse_transaction(&tx, txid, 1).unwrap().fee, 0, "delta {delta}");
+    }
+
+    // Coinbase transactions pay no fee regardless of fee-delta sign.
+    for delta in [30_000_i64, -30_000] {
+        let tx = encode_v7_tx(&[((1, 0), 100_000), ((5, 0), delta)], &[((1, 0), &[0u8; 4])], &[]);
+        assert_eq!(parse_transaction(&tx, txid, 0).unwrap().fee, 0, "coinbase delta {delta}");
+    }
 }
 
 fn sample_orchard_tx() -> std::sync::Arc<Transaction> {
@@ -577,9 +615,18 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         }
     };
 
+    let fee = match transaction {
+        Transaction::V7 { v7_fields, .. } => crate::types::v7_compact_fee(
+            i64::from(v7_fields.value_deltas.fee),
+            transaction.is_coinbase(),
+        ),
+        _ => 0,
+    };
+
     CompactTransaction {
         index,
         txid: transaction.hash(),
+        fee,
         sapling_spends,
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),

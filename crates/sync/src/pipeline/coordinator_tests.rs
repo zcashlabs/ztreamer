@@ -123,6 +123,7 @@ fn prepared(height: u32) -> ParsedCompactBlock {
         vec![CompactTransaction {
             index: 1,
             txid: transaction::Hash(hash(height).0),
+            fee: 0,
             sapling_spends: vec![hash(height).0],
             sapling_outputs: vec![
                 CompactSaplingOutput {

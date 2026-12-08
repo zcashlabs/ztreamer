@@ -39,6 +39,7 @@ impl CompactBlockRecord {
                     Ok(CompactTransaction {
                         index: tx.index,
                         txid: transaction::Hash(array(tx.txid)?),
+                        fee: tx.fee,
                         sapling_spends: tx
                             .spends
                             .into_iter()
@@ -81,6 +82,7 @@ pub(crate) fn transaction(tx: &CompactTransaction) -> proto::CompactTx {
     proto::CompactTx {
         index: tx.index,
         txid: tx.txid.0.to_vec(),
+        fee: tx.fee,
         spends: tx
             .sapling_spends
             .iter()

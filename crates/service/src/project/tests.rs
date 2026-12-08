@@ -24,6 +24,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
         false,
     );
     assert!(orchard.header.is_empty());
+    assert_eq!(orchard.vtx[0].fee, 20_000);
     assert!(orchard.vtx[0].spends.is_empty());
     assert_eq!(orchard.vtx[0].actions[0].cmx, vec![11; 32]);
     assert!(orchard.vtx[0].ironwood_actions.is_empty());
@@ -31,6 +32,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
 
     let nullifiers =
         project_block(record.to_proto(), PoolSelection::from_request(&[]).unwrap(), true);
+    assert_eq!(nullifiers.vtx[0].fee, 20_000);
     assert_eq!(nullifiers.vtx[0].spends[0].nf, vec![7; 32]);
     assert!(nullifiers.vtx[0].outputs.is_empty());
     assert!(nullifiers.vtx[0].actions[0].cmx.is_empty());
@@ -279,6 +281,115 @@ fn v7_pq_inputs_do_not_leak_into_legacy_compact_vin() {
 }
 
 #[test]
+fn v7_transparent_and_mempool_projections_set_compact_fee() {
+    use zakura_chain::{
+        amount::{Amount, NegativeAllowed, NonNegative},
+        block::Height,
+        parameters::NetworkUpgrade,
+        transaction::{
+            LockTime,
+            v7::{CoinbaseBundle, V7Fields, ValueDeltas},
+        },
+    };
+
+    let v7_with_fee = |fee_delta: i64, coinbase: Option<CoinbaseBundle>| Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        inputs: if coinbase.is_some() {
+            Vec::new()
+        } else {
+            vec![transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint { hash: transaction::Hash([1_u8; 32]), index: 0 },
+                unlock_script: transparent::Script::new(&[0x51]),
+                sequence: u32::MAX,
+            }]
+        },
+        outputs: vec![transparent::Output {
+            value: 1_000_u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        }],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: Amount::<NegativeAllowed>::try_from(-fee_delta).unwrap(),
+                fee: Amount::<NegativeAllowed>::try_from(fee_delta).unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase,
+            ..V7Fields::default()
+        }),
+    };
+
+    // Transparent-only v7 transactions added via add_transparent_txs carry their negated fee delta,
+    // while positive, out-of-range, and coinbase deltas stay unset (0).
+    let normal = v7_with_fee(-15_000, None);
+    let positive_delta = v7_with_fee(15_000, None);
+    let oversized_delta = v7_with_fee(-i64::from(u32::MAX) - 1, None);
+    let coinbase = v7_with_fee(
+        30_000,
+        Some(
+            CoinbaseBundle::new(
+                Height(100),
+                Amount::<NonNegative>::try_from(100_000_i64).unwrap(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap(),
+        ),
+    );
+    let mut block = proto::CompactBlock {
+        vtx: vec![
+            proto::CompactTx { index: 0, txid: vec![0x11; 32], ..Default::default() },
+            proto::CompactTx { index: 1, txid: vec![0x22; 32], ..Default::default() },
+            proto::CompactTx { index: 2, txid: vec![0x33; 32], ..Default::default() },
+            proto::CompactTx { index: 3, txid: vec![0x44; 32], ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    add_transparent_txs(&mut block, [&normal, &positive_delta, &oversized_delta, &coinbase]);
+    assert_eq!(block.vtx[0].fee, 15_000);
+    assert_eq!(block.vtx[1].fee, 0);
+    assert_eq!(block.vtx[2].fee, 0);
+    assert_eq!(block.vtx[3].fee, 0);
+
+    // Mempool projection preserves the fee of a real Zakura v7 transaction (fee delta -20_000).
+    const ZAKURA_V7_SAPLING_HEX: &str = concat!(
+        "0700008020a387879230e14200000000030000e00bf1ffffffffff020040420f00000000000500e0b1ffffff",
+        "ffffff020000460002c0270900000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac60",
+        "cc05000000000017a9141f202122232425262728292a2b2c2d2e2f3031328700000200c20253f428426ac6bc",
+        "fa295c1e7ae66e7dc6632fc043db4af8013aecfcae5e0d54e2931503fd4666dad3d80d4af21b6439071e76f5",
+        "9a87ca62606f346c7f95cc21a89336015c362c143165a6701b787fc6cc25c1c6809b329b24b58992d532dc45",
+        "0499789f4c06545b2d31f7dbe864f19b3737130613441d97f6a87c4b3453352c83cb8649688f6cff47d2b6c4",
+        "f131ac0005efb734f7fb036f319df87960483e3e8c389bf1d96fc04fc2288284cd482406727b3aa24f0e89cc",
+        "229d1dc47cd444b38f00010200fd66025449f09cac000d4f1a5efd97c6c50be1e02c1bae71e81a6dbbb474ec",
+        "3f7cd73c749bac26ce7db2d998a5b5b3f697f8fa5d28e76bc879e52dbbe5ca278873a849599d15ce608a9839",
+        "d60827ae18f05bca1120c6266b1179a483bacc90430ce36f613d597e4491e22c966c3d24fa20e6ba5c01a0c3",
+        "7d94965f6cea50c8784348294d789f6604fd9625619e674d5b5b47065c0f52b551e128f9574ddb3186ae0da0",
+        "70491707211ac47d321d678f9ac8810eba17b3990f6876776f17b21c5086339a078a4f8a8ffef10776a55c5f",
+        "cd9ddd2f3338d982465c105787b25b1fd65b9e89d3928934b9feea35d80e51309e74d2eb320f15d7fe18465b",
+        "554b5dc3e5ade31bd6708a1ac42f41ec15004417d6bd65569726576220d1de9fac1df907f41e070857f1deeb",
+        "def39b7c833e2d628b8b46fbcfeec1af310603e92a026f72bd988fbc7092b568f0823918ebb787361b733842",
+        "34d1508627f4a0de041df79c7d3ab60af95c0b8c72125af9e6d38503f3dbd1bac8d49f17babeeb551ebf1078",
+        "5d89917b3315189414ed0492b157f0f405a2493f6c4b4bb435e8170d43e034746059074401007641313d2477",
+        "7b9350c5b0e3657fd02d90301fd0cecb2f666a1fb1195de61abcce5934d78f28f1c71f7725ed27d316f1695a",
+        "74b20d9bfd5565f751205bf972020100d0177231ce1421728a1a7cd82e5557d85380b9f23b779c40dfd475ff",
+        "d20c1e87d7132a231ce9e87c71ca3fdd99219a9c3bfb78bc7d8e34262d1436a044a9760e01009dbdca708e73",
+        "ffce7d8bafa6f9f342eb2619115490a31e3cd87335534295d8d6a6f9bd9894937b3ac9e819d6e6e14c081468",
+        "58dcb93ad5cb8e84506dc057c504",
+    );
+    let sapling_bytes = hex::decode(ZAKURA_V7_SAPLING_HEX).unwrap();
+    let mempool =
+        compact_mempool_txs(&[(sapling_bytes, transaction::Hash([0x55; 32]))], all_pools(), &[])
+            .unwrap();
+    assert_eq!(mempool.len(), 1);
+    assert_eq!(mempool[0].fee, 20_000);
+}
+
+#[test]
 fn mempool_exclusions_drop_unambiguous_suffixes_only() {
     let orchard = shielded_transaction(&BLOCK_TESTNET_1842421_BYTES, |transaction| {
         transaction.orchard_actions().next().is_some()
@@ -382,6 +493,7 @@ fn every_pool_record() -> CompactBlockRecord {
         transactions: vec![CompactTransaction {
             index: 5,
             txid: transaction::Hash([6; 32]),
+            fee: 20_000,
             sapling_spends: vec![[7; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [8; 32],

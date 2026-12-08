@@ -2,13 +2,15 @@
 //!
 //! A v7 transaction carries three length-framed maps keyed by `(bundleType, bundleVariant)`:
 //! `mValuePoolDeltas`, `mEffectBundles`, and `mAuthBundles`. This parser checks ZIP 248's
-//! structural map rules and extracts only the shielded wallet-scanning fields from the Sapling
-//! `(2, 0)`, Orchard `(3, 0)`, and Ironwood `(4, 0)` effecting bundles.
+//! structural map rules, extracts the shielded wallet-scanning fields from the Sapling `(2, 0)`,
+//! Orchard `(3, 0)`, and Ironwood `(4, 0)` effecting bundles, and extracts the explicit fee delta
+//! from the fee bundle `(5, 0)` for non-coinbase transactions.
 //!
-//! Unknown variants of those three shielded pools fail closed so a future variant cannot silently
-//! drop commitments and corrupt pool tree sizes. Transparent bundles (including post-quantum
-//! transparent inputs and outputs, whether in bundle `(7, 0)` or inside `(0, 0)`), coinbase
-//! `(1, 0)`, and other unrecognised bundle types are skipped by their declared lengths.
+//! Unknown variants of those three shielded pools or the fee bundle fail closed so a future
+//! variant cannot silently drop commitments, corrupt pool tree sizes, or misreport fees.
+//! Transparent bundles (including post-quantum transparent inputs and outputs, whether in bundle
+//! `(7, 0)` or inside `(0, 0)`), coinbase `(1, 0)`, and other unrecognised bundle types are
+//! skipped by their declared lengths.
 //!
 //! This parser assumes upstream consensus validation for bundle-level semantics it does not inspect
 //! (such as value balance, shielded deltas without effects, authorizing payload contents, Orchard
@@ -17,14 +19,16 @@
 
 use crate::{
     Digest,
-    types::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction},
+    types::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction, v7_compact_fee},
 };
 
 use super::{MAX_TRANSACTION_BYTES, TransactionParseError, reader::Reader};
 
+const BUNDLE_TYPE_COINBASE: u32 = 1;
 const BUNDLE_TYPE_SAPLING: u32 = 2;
 const BUNDLE_TYPE_ORCHARD: u32 = 3;
 const BUNDLE_TYPE_IRONWOOD: u32 = 4;
+const BUNDLE_TYPE_FEE: u32 = 5;
 const BUNDLE_VARIANT_0: u32 = 0;
 
 /// Minimum encoded bytes per `mValuePoolDeltas` entry: type (1) + variant (1) + i64 delta (8).
@@ -48,12 +52,15 @@ pub(crate) fn parse_v7_bundles(
     reader: &mut Reader<'_>,
     compact: &mut CompactTransaction,
 ) -> Result<(), TransactionParseError> {
-    let deltas = read_delta_map(reader)?;
+    let (deltas, fee_delta) = read_delta_map(reader)?;
     let effects = read_bundle_map(reader)?;
     let auths = read_bundle_map(reader)?;
 
     check_variant_consistency(&deltas, &effects, &auths)?;
     check_auth_requires_effect(&effects, &auths)?;
+
+    let is_coinbase = effects.binary_search_by_key(&BUNDLE_TYPE_COINBASE, |e| e.bundle.0).is_ok();
+    compact.fee = fee_delta.map_or(0, |delta| v7_compact_fee(delta, is_coinbase));
 
     for entry in &effects {
         match entry.bundle {
@@ -95,25 +102,38 @@ fn read_bundle_id(reader: &mut Reader<'_>) -> Result<BundleId, TransactionParseE
     Ok((bundle_type, bundle_variant))
 }
 
-fn read_delta_map(reader: &mut Reader<'_>) -> Result<Vec<DeltaEntry>, TransactionParseError> {
+fn read_delta_map(
+    reader: &mut Reader<'_>,
+) -> Result<(Vec<DeltaEntry>, Option<i64>), TransactionParseError> {
     let count = reader.count()?;
     reader.ensure_items(count, MIN_DELTA_ENTRY_BYTES)?;
     let mut previous_type: Option<u32> = None;
-    (0..count)
-        .map(|_| {
-            let offset = reader.offset();
-            let bundle = read_bundle_id(reader)?;
-            ensure_increasing_type(previous_type, bundle.0, offset)?;
-            previous_type = Some(bundle.0);
-            if reader.i64()? == 0 {
+    let mut fee_delta = None;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let offset = reader.offset();
+        let bundle = read_bundle_id(reader)?;
+        ensure_increasing_type(previous_type, bundle.0, offset)?;
+        previous_type = Some(bundle.0);
+        let value = reader.i64()?;
+        if value == 0 {
+            return Err(TransactionParseError::InvalidV7Bundle {
+                offset,
+                reason: "a zero value pool delta must be omitted",
+            });
+        }
+        if bundle.0 == BUNDLE_TYPE_FEE {
+            if bundle.1 != BUNDLE_VARIANT_0 {
                 return Err(TransactionParseError::InvalidV7Bundle {
                     offset,
-                    reason: "a zero value pool delta must be omitted",
+                    reason: "unsupported v7 fee bundle variant",
                 });
             }
-            Ok((bundle, offset))
-        })
-        .collect()
+            fee_delta = Some(value);
+        }
+        entries.push((bundle, offset));
+    }
+    Ok((entries, fee_delta))
 }
 
 fn read_bundle_map<'a>(
