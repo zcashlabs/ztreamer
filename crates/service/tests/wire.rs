@@ -71,6 +71,21 @@ async fn wire_server_preserves_blocks_filters_and_boundaries() {
             tonic::Code::InvalidArgument
         );
     }
+    let mut pq_range = support::range(0, 10);
+    pq_range.pool_types = vec![proto::PoolType::PqTransparent as i32];
+    assert_eq!(
+        client.get_block_range(pq_range.clone()).await.unwrap_err().code(),
+        tonic::Code::Unimplemented
+    );
+    let mut expected_nullifiers = reference.service.range(pq_range.clone(), true).await.unwrap();
+    let mut actual_nullifiers =
+        client.get_block_range_nullifiers(pq_range).await.unwrap().into_inner();
+    while let Some(expected) = expected_nullifiers.next().await {
+        let expected = expected.unwrap();
+        let actual = actual_nullifiers.message().await.unwrap().expect("complete stream");
+        assert_eq!(actual.encode_to_vec(), expected.encode_to_vec());
+    }
+    assert!(actual_nullifiers.message().await.unwrap().is_none());
     server.stop().await;
 }
 

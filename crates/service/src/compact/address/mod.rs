@@ -19,21 +19,27 @@ impl CompactService {
         &self,
         request: proto::TransparentAddressBlockFilter,
     ) -> Result<RpcStream<proto::RawTransaction>, Status> {
-        let address = self.parse_address(&request.address)?;
+        let address = self.parse_address_syntax(&request.address)?;
         let range =
             request.range.ok_or_else(|| Status::invalid_argument("block range is required"))?;
-        let tip = self.zakura_tip().await?;
         let endpoint = |endpoint: Option<proto::BlockId>| -> Result<Option<u32>, Status> {
             endpoint
                 .map(|block| {
                     u32::try_from(block.height)
-                        .map(|height| height.min(tip))
                         .map_err(|_| Status::invalid_argument("block height exceeds u32"))
                 })
                 .transpose()
         };
-        let mut start = endpoint(range.start)?.unwrap_or(0);
-        let mut end = endpoint(range.end)?.unwrap_or(tip);
+        let raw_start = endpoint(range.start)?;
+        let raw_end = endpoint(range.end)?;
+        if address.is_pq() && !self.backend.supports_pq_transparent() {
+            return Err(Status::unimplemented(
+                "post-quantum transparent addresses are not supported by this backend",
+            ));
+        }
+        let tip = self.zakura_tip().await?;
+        let mut start = raw_start.map_or(0, |height| height.min(tip));
+        let mut end = raw_end.map_or(tip, |height| height.min(tip));
         if end == 0 {
             end = tip;
         }
@@ -117,18 +123,21 @@ impl CompactService {
         &self,
         addresses: impl IntoIterator<Item = String>,
     ) -> Result<HashSet<TransparentAddress>, Status> {
-        addresses.into_iter().map(|address| self.parse_address(&address)).collect()
-    }
-
-    pub(crate) fn parse_address(&self, address: &str) -> Result<TransparentAddress, Status> {
-        let parsed = TransparentAddress::parse(address, &self.backend.network())
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if parsed.is_pq() && !self.backend.supports_pq_transparent() {
+        let parsed: HashSet<TransparentAddress> = addresses
+            .into_iter()
+            .map(|address| self.parse_address_syntax(&address))
+            .collect::<Result<_, _>>()?;
+        if !self.backend.supports_pq_transparent() && parsed.iter().any(TransparentAddress::is_pq) {
             return Err(Status::unimplemented(
                 "post-quantum transparent addresses are not supported by this backend",
             ));
         }
         Ok(parsed)
+    }
+
+    pub(crate) fn parse_address_syntax(&self, address: &str) -> Result<TransparentAddress, Status> {
+        TransparentAddress::parse(address, &self.backend.network())
+            .map_err(|error| Status::invalid_argument(error.to_string()))
     }
 
     async fn zakura_tip(&self) -> Result<u32, Status> {
@@ -142,7 +151,7 @@ impl CompactService {
 
 fn utxo_reply(utxo: AddressUtxo) -> Result<proto::GetAddressUtxosReply, Status> {
     let index = i32::try_from(utxo.outpoint.index)
-        .map_err(|_| Status::out_of_range("transparent output index exceeds i32"))?;
+        .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?;
     let value_zat = i64::try_from(u64::from(utxo.output.value()))
         .map_err(|_| Status::out_of_range("transparent output value exceeds i64"))?;
     let (script, pq) = match utxo.output {

@@ -257,6 +257,21 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
         backend.address_utxos(HashSet::from([legacy_b_addr, pq_a, pq_b])).await.unwrap(),
         expected_mixed_utxos
     );
+
+    // Unrecognized format-0 PQ schemes are not indexed by Zakura and must return Unimplemented.
+    let unknown_scheme = TransparentAddress::pq(&network, PqLock::new(0, 2, [0xee; 32]).unwrap());
+    assert!(matches!(
+        backend.address_transaction_ids(unknown_scheme, Height(0)..=Height(3)).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert!(matches!(
+        backend.address_balance(HashSet::from([unknown_scheme])).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert!(matches!(
+        backend.address_utxos(HashSet::from([unknown_scheme])).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
 }
 
 #[tokio::test]

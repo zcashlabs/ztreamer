@@ -151,9 +151,11 @@ impl CompactTxStreamer for CompactService {
         let mut request = request.into_inner();
         let mut seen = HashSet::new();
         let mut value_zat = 0i64;
+        let mut deferred_unimplemented: Option<Status> = None;
+        let supports_pq = self.backend().supports_pq_transparent();
         while let Some(address) = request.next().await {
             let address = address?.address;
-            let parsed = self.parse_address(&address)?;
+            let parsed = self.parse_address_syntax(&address)?;
             if seen.contains(&parsed) {
                 continue;
             }
@@ -163,10 +165,31 @@ impl CompactTxStreamer for CompactService {
                 )));
             }
             seen.insert(parsed);
-            let balance = self.taddress_balance_parsed(HashSet::from([parsed])).await?.value_zat;
-            value_zat = value_zat
-                .checked_add(balance)
-                .ok_or_else(|| Status::out_of_range("transparent balance exceeds i64"))?;
+            if parsed.is_pq() && !supports_pq {
+                deferred_unimplemented.get_or_insert_with(|| {
+                    Status::unimplemented(
+                        "post-quantum transparent addresses are not supported by this backend",
+                    )
+                });
+                continue;
+            }
+            if deferred_unimplemented.is_some() {
+                continue;
+            }
+            match self.taddress_balance_parsed(HashSet::from([parsed])).await {
+                Ok(balance) => {
+                    value_zat = value_zat
+                        .checked_add(balance.value_zat)
+                        .ok_or_else(|| Status::out_of_range("transparent balance exceeds i64"))?;
+                }
+                Err(status) if status.code() == tonic::Code::Unimplemented => {
+                    deferred_unimplemented.get_or_insert(status);
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        if let Some(status) = deferred_unimplemented {
+            return Err(status);
         }
         Ok(Response::new(proto::Balance { value_zat }))
     }

@@ -598,3 +598,35 @@ async fn mainnet_and_testnet_skip_pq_probe_under_provisional_policy() {
         );
     }
 }
+
+#[tokio::test]
+async fn unrecognized_format_0_scheme_returns_unimplemented_without_rpc() {
+    let network = Network::new_regtest(Default::default());
+    let unknown_scheme = TransparentAddress::pq(&network, PqLock::new(0, 2, [0x22; 32]).unwrap());
+
+    let mock = mock_network(network.clone(), 5, |method, _| match method {
+        "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+        _ => Reply::Close,
+    })
+    .await;
+    let backend = connect_backend(&mock, network).await;
+    assert!(backend.supports_pq_transparent());
+    let after_connect = mock.seen().len();
+
+    assert!(matches!(
+        backend
+            .address_transaction_ids(unknown_scheme, block::Height(1)..=block::Height(5))
+            .await
+            .unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert!(matches!(
+        backend.address_balance(HashSet::from([unknown_scheme])).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert!(matches!(
+        backend.address_utxos(HashSet::from([unknown_scheme])).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert_eq!(mock.seen().len(), after_connect);
+}

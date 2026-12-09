@@ -217,6 +217,30 @@ async fn mempool_requests_select_their_pools_and_exclusions() {
 
     // All four requests reused the single shared snapshot.
     assert_eq!(backend.calls(), 1);
+
+    // PQ_TRANSPARENT is rejected with Unimplemented and invalid pool types with InvalidArgument,
+    // without touching the backend.
+    let pq_err = service
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::PqTransparent as i32],
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(pq_err.code(), tonic::Code::Unimplemented);
+    for invalid in [proto::PoolType::Invalid as i32, 99] {
+        let err = service
+            .mempool_tx(proto::GetMempoolTxRequest {
+                pool_types: vec![proto::PoolType::PqTransparent as i32, invalid],
+                ..Default::default()
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+    assert_eq!(backend.calls(), 1);
 }
 
 #[tokio::test(start_paused = true)]

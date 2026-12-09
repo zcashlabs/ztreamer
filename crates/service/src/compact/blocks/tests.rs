@@ -157,6 +157,8 @@ async fn streams_cross_range_descending_and_fetches_transparent_data() {
     assert_eq!(info.sapling_activation_height, 419_200);
     assert_eq!(info.consensus_branch_id, "37a5165b");
     assert_eq!(info.block_height, 3_464_754);
+    assert_eq!(info.lightwallet_protocol_version, "v0.7.0-pq.1");
+    assert!(!info.pq_compact_support);
     assert!(!info.zcashd_build.is_empty());
     assert!(!info.zcashd_subversion.is_empty());
 }
@@ -377,4 +379,139 @@ async fn block_above_the_tip_comes_from_the_node_as_the_index_serves_it() {
         ctx.service.get_block(Request::new(by_hash)).await.unwrap_err().code(),
         tonic::Code::NotFound
     );
+}
+
+#[tokio::test]
+async fn pq_transparent_pool_type_is_unimplemented_on_range_and_mempool_and_stripped_on_nullifiers()
+{
+    let ctx = EphemeralService::sealed_through(10).await;
+    assert!(!ctx.service.lightd_info().pq_compact_support);
+    assert_eq!(ctx.service.lightd_info().lightwallet_protocol_version, "v0.7.0-pq.1");
+
+    // GetBlockRange rejects PQ_TRANSPARENT with Unimplemented, and invalid/unknown values with
+    // InvalidArgument (even when combined with PQ_TRANSPARENT).
+    for pools in [
+        vec![proto::PoolType::PqTransparent as i32],
+        vec![proto::PoolType::Orchard as i32, proto::PoolType::PqTransparent as i32],
+    ] {
+        let mut req = range(0, 5);
+        req.pool_types = pools;
+        assert_eq!(
+            ctx.service.get_block_range(Request::new(req)).await.err().unwrap().code(),
+            tonic::Code::Unimplemented
+        );
+    }
+    for pools in [
+        vec![proto::PoolType::Invalid as i32],
+        vec![99],
+        vec![proto::PoolType::PqTransparent as i32, proto::PoolType::Invalid as i32],
+        vec![proto::PoolType::PqTransparent as i32, 99],
+    ] {
+        let mut req = range(0, 5);
+        req.pool_types = pools;
+        assert_eq!(
+            ctx.service.get_block_range(Request::new(req)).await.err().unwrap().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    // GetMempoolTx rejects PQ_TRANSPARENT with Unimplemented before querying the backend.
+    assert_eq!(
+        CompactTxStreamer::get_mempool_tx(
+            &ctx.service,
+            Request::new(proto::GetMempoolTxRequest {
+                pool_types: vec![proto::PoolType::PqTransparent as i32],
+                ..Default::default()
+            }),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code(),
+        tonic::Code::Unimplemented
+    );
+    for invalid in [proto::PoolType::Invalid as i32, 99] {
+        assert_eq!(
+            CompactTxStreamer::get_mempool_tx(
+                &ctx.service,
+                Request::new(proto::GetMempoolTxRequest {
+                    pool_types: vec![proto::PoolType::PqTransparent as i32, invalid],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .err()
+            .unwrap()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    // GetBlockRangeNullifiers strips TRANSPARENT and PQ_TRANSPARENT and succeeds without
+    // touching the backend, matching the default shielded nullifier response.
+    let baseline: Vec<Vec<u8>> = ctx
+        .service
+        .get_block_range_nullifiers(Request::new(range(0, 5)))
+        .await
+        .unwrap()
+        .into_inner()
+        .map(|block| block.unwrap().to_bytes().to_vec())
+        .collect()
+        .await;
+    for pools in [
+        vec![proto::PoolType::Transparent as i32],
+        vec![proto::PoolType::PqTransparent as i32],
+        vec![proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
+    ] {
+        let mut req = range(0, 5);
+        req.pool_types = pools.clone();
+        let actual: Vec<Vec<u8>> = ctx
+            .service
+            .get_block_range_nullifiers(Request::new(req))
+            .await
+            .unwrap()
+            .into_inner()
+            .map(|block| block.unwrap().to_bytes().to_vec())
+            .collect()
+            .await;
+        assert_eq!(actual, baseline, "{pools:?}");
+    }
+
+    let mut orchard_only_req = range(0, 5);
+    orchard_only_req.pool_types = vec![proto::PoolType::Orchard as i32];
+    let orchard_baseline: Vec<Vec<u8>> = ctx
+        .service
+        .get_block_range_nullifiers(Request::new(orchard_only_req))
+        .await
+        .unwrap()
+        .into_inner()
+        .map(|block| block.unwrap().to_bytes().to_vec())
+        .collect()
+        .await;
+    let mut mixed_req = range(0, 5);
+    mixed_req.pool_types = vec![
+        proto::PoolType::Transparent as i32,
+        proto::PoolType::PqTransparent as i32,
+        proto::PoolType::Orchard as i32,
+    ];
+    let mixed_actual: Vec<Vec<u8>> = ctx
+        .service
+        .get_block_range_nullifiers(Request::new(mixed_req))
+        .await
+        .unwrap()
+        .into_inner()
+        .map(|block| block.unwrap().to_bytes().to_vec())
+        .collect()
+        .await;
+    assert_eq!(mixed_actual, orchard_baseline);
+
+    // GetBlockRangeNullifiers still rejects invalid/unknown pool types.
+    for invalid in [proto::PoolType::Invalid as i32, 99] {
+        let mut req = range(0, 5);
+        req.pool_types = vec![proto::PoolType::PqTransparent as i32, invalid];
+        assert_eq!(
+            ctx.service.get_block_range_nullifiers(Request::new(req)).await.err().unwrap().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 }

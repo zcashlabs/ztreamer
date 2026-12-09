@@ -41,6 +41,14 @@ impl PoolSelection {
         !self.transparent && self.sapling && self.orchard && self.ironwood
     }
 
+    pub(crate) fn from_range_request(pool_types: &[i32], nullifiers: bool) -> Result<Self, Status> {
+        if nullifiers {
+            Self::from_nullifiers_request(pool_types)
+        } else {
+            Self::from_request(pool_types)
+        }
+    }
+
     pub(crate) fn from_request(pool_types: &[i32]) -> Result<Self, Status> {
         Self::from_mempool_request(pool_types)
     }
@@ -53,16 +61,55 @@ impl PoolSelection {
 
         let mut selection =
             Self { transparent: false, sapling: false, orchard: false, ironwood: false };
+        let mut pq_transparent = false;
         for &pool_type in pool_types {
             match proto::PoolType::try_from(pool_type) {
                 Ok(proto::PoolType::Sapling) => selection.sapling = true,
                 Ok(proto::PoolType::Orchard) => selection.orchard = true,
                 Ok(proto::PoolType::Ironwood) => selection.ironwood = true,
                 Ok(proto::PoolType::Transparent) => selection.transparent = true,
+                Ok(proto::PoolType::PqTransparent) => pq_transparent = true,
                 Ok(proto::PoolType::Invalid) | Err(_) => {
                     return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
                 }
             }
+        }
+        if pq_transparent {
+            return Err(Status::unimplemented(
+                "PoolType.PQ_TRANSPARENT is not supported by this server (pqCompactSupport is false)",
+            ));
+        }
+        Ok(selection)
+    }
+
+    /// Strips `TRANSPARENT` and `PQ_TRANSPARENT`, then defaults to every shielded pool if none
+    /// remain, per `GetBlockRangeNullifiers` in `lightwallet-protocol` `v0.7.0-pq.1`.
+    pub(crate) fn from_nullifiers_request(pool_types: &[i32]) -> Result<Self, Status> {
+        let mut selection =
+            Self { transparent: false, sapling: false, orchard: false, ironwood: false };
+        let mut any_shielded = false;
+        for &pool_type in pool_types {
+            match proto::PoolType::try_from(pool_type) {
+                Ok(proto::PoolType::Sapling) => {
+                    selection.sapling = true;
+                    any_shielded = true;
+                }
+                Ok(proto::PoolType::Orchard) => {
+                    selection.orchard = true;
+                    any_shielded = true;
+                }
+                Ok(proto::PoolType::Ironwood) => {
+                    selection.ironwood = true;
+                    any_shielded = true;
+                }
+                Ok(proto::PoolType::Transparent | proto::PoolType::PqTransparent) => {}
+                Ok(proto::PoolType::Invalid) | Err(_) => {
+                    return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
+                }
+            }
+        }
+        if !any_shielded {
+            return Ok(Self { transparent: false, sapling: true, orchard: true, ironwood: true });
         }
         Ok(selection)
     }
@@ -379,8 +426,7 @@ fn convert_transaction(
         outputs,
         actions,
         ironwood_actions,
-        vin: Vec::new(),
-        vout: Vec::new(),
+        ..Default::default()
     })
 }
 
