@@ -149,31 +149,32 @@ impl CompactTxStreamer for CompactService {
         request: Request<tonic::Streaming<proto::Address>>,
     ) -> Result<Response<proto::Balance>, Status> {
         let mut request = request.into_inner();
+        let mut total_messages = 0usize;
         let mut seen = HashSet::new();
         let mut value_zat = 0i64;
         let mut deferred_unimplemented: Option<Status> = None;
         let supports_pq = self.backend().supports_pq_transparent();
         while let Some(address) = request.next().await {
-            let address = address?.address;
-            let parsed = self.parse_address_syntax(&address)?;
-            if seen.contains(&parsed) {
-                continue;
-            }
-            if seen.len() >= MAX_BALANCE_STREAM_ADDRESSES {
+            if total_messages >= MAX_BALANCE_STREAM_ADDRESSES {
                 return Err(Status::resource_exhausted(format!(
-                    "too many distinct addresses (limit {MAX_BALANCE_STREAM_ADDRESSES})"
+                    "too many addresses (limit {MAX_BALANCE_STREAM_ADDRESSES})"
                 )));
             }
-            seen.insert(parsed);
+            total_messages += 1;
+            let address = address?.address;
+            let parsed = self.parse_address_syntax(&address)?;
+            if deferred_unimplemented.is_some() {
+                continue;
+            }
+            if !seen.insert(parsed) {
+                continue;
+            }
             if parsed.is_pq() && !supports_pq {
                 deferred_unimplemented.get_or_insert_with(|| {
                     Status::unimplemented(
                         "post-quantum transparent addresses are not supported by this backend",
                     )
                 });
-                continue;
-            }
-            if deferred_unimplemented.is_some() {
                 continue;
             }
             match self.taddress_balance_parsed(HashSet::from([parsed])).await {

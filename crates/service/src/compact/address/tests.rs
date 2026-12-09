@@ -671,6 +671,12 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unimplemented);
 
+    // Duplicate messages still count toward the per-stream message cap.
+    let duplicates = (0..=10_000).map(move |_| proto::Address { address: pq_str.clone() });
+    let status =
+        client.get_taddress_balance_stream(tokio_stream::iter(duplicates)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+
     drop(client);
     server.stop().await;
 }
