@@ -3991,9 +3991,8 @@ dependencies = [
 
 [[package]]
 name = "zakura"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e920bfe43535e27f342e0a826cc952a1574ba049b502886df9b36c63f125737"
+version = "1.9.1"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "bytes",
  "chrono",
@@ -4115,8 +4114,7 @@ dependencies = [
 [[package]]
 name = "zakura-chain"
 version = "16.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecd3fa276f77febeeed5ffdacd3ea1a343ea39cd588edfbd34428a5d30730043"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "bech32",
  "bitflags",
@@ -4163,9 +4161,8 @@ dependencies = [
 
 [[package]]
 name = "zakura-consensus"
-version = "18.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80a7dd236927fc1f50220684c5b3d111c233bb21ce99394d827625bd56dfb452"
+version = "19.0.0"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "chrono",
  "futures",
@@ -4252,8 +4249,7 @@ dependencies = [
 [[package]]
 name = "zakura-header-chain"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6ca415ce55ed599eca0ed1161e938347c5817d0436568e45b4adcd1fe440dba"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "chrono",
  "rayon",
@@ -4264,9 +4260,8 @@ dependencies = [
 
 [[package]]
 name = "zakura-jsonl-trace"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6833a9f7934068768c5c811fb58d0a6481587afa5d25b7361b40a1744aa20c17"
+version = "1.4.0"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4303,12 +4298,12 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8f75d8ef302f4e1ebdfdcf0e37aa45897919f5fe7fff10d483722becb641ae6"
+version = "0.2.0"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "chrono",
  "metrics",
+ "serde",
  "thiserror",
  "zakura-chain",
  "zakura-node-services",
@@ -4320,8 +4315,7 @@ dependencies = [
 [[package]]
 name = "zakura-mmr-tree"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a96d6aad9a2b543431e46c185496c1a759d983688773aa8c7c21bd3858515c9"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "blake2b_simd",
  "byteorder",
@@ -4331,8 +4325,7 @@ dependencies = [
 [[package]]
 name = "zakura-network"
 version = "19.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85450e83d58923eab671edd6968953324f7383d71113e2737289b5eec7d45b85"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -4370,8 +4363,7 @@ dependencies = [
 [[package]]
 name = "zakura-node-services"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccf91cc0e6d34da4137ba96f176a737fb80ba52e403fdd858c577928ed1b3dfb"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "serde",
  "tokio",
@@ -4501,8 +4493,7 @@ dependencies = [
 [[package]]
 name = "zakura-quic"
 version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68c7024d1fa5138ad7b13559b5e9ed446813f72c70e479bdac830bb26a2ea022"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "blake2b_simd",
  "bytes",
@@ -4568,9 +4559,8 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "19.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23330e364727624894582e69c9be8f4812c93549d13bece946f87d24e10c38d4"
+version = "20.0.0"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4627,8 +4617,7 @@ dependencies = [
 [[package]]
 name = "zakura-rt"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1371b261da5b0b9a3223676dbdd65691719dc75d41ec47a072100b82fbe075cf"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "pin-project-lite",
  "rand 0.10.4",
@@ -4670,9 +4659,8 @@ dependencies = [
 
 [[package]]
 name = "zakura-script"
-version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fb705dcedce2c50cc8a77136a282948be66cf06d941fcfbbe970fde09aaea58"
+version = "5.2.0"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "thiserror",
  "zakura-chain",
@@ -4746,8 +4734,7 @@ dependencies = [
 [[package]]
 name = "zakura-state"
 version = "19.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44bae6ff4e43d14dbfd66bbbfea84f916fa29cd66efc43c89ff1aa9415daec5"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -4779,8 +4766,7 @@ dependencies = [
 [[package]]
 name = "zakura-test"
 version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c193784504e4dc235f0ab5dcb3b0252594b93a915356952a75a29339dc7b4c"
+source = "git+https://github.com/zakura-core/zakura.git?rev=b685f9be014e4709a99df7ac52dab2508569efb6#b685f9be014e4709a99df7ac52dab2508569efb6"
 dependencies = [
  "eyre",
  "futures",
@@ -4969,7 +4955,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "ztreamer-backend"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "thiserror",
  "tonic",
@@ -4981,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-blocking"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "thiserror",
  "tokio",
@@ -4991,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-chain"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "criterion",
  "prost",
@@ -5008,7 +4994,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "ed25519-zebra",
@@ -5056,7 +5042,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-embedded"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -5082,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-import"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5126,7 +5112,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-index"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "criterion",
  "heed",
@@ -5148,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-jsonrpc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5170,7 +5156,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-p2p"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
  "tokio",
@@ -5187,7 +5173,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
  "tonic",
@@ -5197,7 +5183,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-remote"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5236,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-replicator"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "ed25519-zebra",
@@ -5263,7 +5249,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-service"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "criterion",
@@ -5292,7 +5278,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-snapshot"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -5310,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-sync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "heed",
  "metrics",
@@ -5328,7 +5314,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamerd"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "clap",
