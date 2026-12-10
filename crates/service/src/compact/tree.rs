@@ -428,6 +428,7 @@ mod tests {
                 Reply::Result(serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap())
             }
             "getblockhash" => Reply::Result(json!(Network::Mainnet.genesis_hash().to_string())),
+            "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
             _ => {
                 let start = seen.body["params"][1].as_u64().unwrap() as usize;
                 let limit = seen.body["params"][2].as_u64().map_or(usize::MAX, |n| n as usize);

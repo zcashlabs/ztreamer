@@ -36,6 +36,7 @@ async fn remote_service()
             Reply::Result(serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap())
         }
         "getblockhash" => Reply::Result(json!(Network::Mainnet.genesis_hash().to_string())),
+        "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
         _ => Reply::Result(json!([])),
     })
     .await;
