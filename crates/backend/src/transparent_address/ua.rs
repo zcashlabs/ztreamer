@@ -20,8 +20,8 @@ const HRP_PADDING_LEN: usize = 16;
 /// Maximum valid ZIP 316 typecode and item length value.
 const MAX_TYPECODE: u32 = 0x0200_0000;
 
-/// Provisional ZIP 316 receiver typecode for format-0 PQ transparent outputs (1-byte scheme +
-/// 32-byte commitment, matching `zakura-core/common#812`).
+/// ZIP 316 receiver typecode for format-0 PQ transparent outputs (ZIP 273): a 1-byte scheme
+/// and a 32-byte commitment.
 const PQ_FORMAT_0_TYPECODE: u32 = 0x04;
 /// Encoded length of a format-0 PQ receiver: 1-byte scheme + 32-byte commitment.
 const PQ_RECEIVER_LEN: usize = 33;
