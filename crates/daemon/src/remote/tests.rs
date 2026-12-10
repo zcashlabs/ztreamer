@@ -203,20 +203,35 @@ fn regtest_follows_the_activation_heights_of_the_node() {
     assert_eq!(NetworkUpgrade::current(&network, Height(3)), NetworkUpgrade::Nu6);
 }
 
-/// A `getblockchaininfo` answer of a Testnet-genesis node that reports `upgrades`.
-fn testnet_info(upgrades: serde_json::Value) -> GetBlockchainInfoResponse {
+/// A `getblockchaininfo` answer of a node on `chain` that reports `upgrades`.
+fn node_info(chain: &str, upgrades: serde_json::Value) -> GetBlockchainInfoResponse {
     let mut info = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
-    info["chain"] = json!("test");
+    info["chain"] = json!(chain);
     info["upgrades"] = upgrades;
     serde_json::from_value(info).unwrap()
 }
 
 #[test]
+fn mainnet_refuses_a_node_with_another_nu8_height() {
+    let built = NetworkUpgrade::Nu8.activation_height(&Network::Mainnet);
+    let nu8 = |height: u32| json!({ "42e13092": { "name": "NU8", "activationheight": height, "status": "pending" } });
+    let matching = built.map_or_else(|| json!({}), |height| nu8(height.0));
+    let other = nu8(built.map_or(4_000_000, |height| height.0 + 1));
+
+    check_mainnet_nu8_height(&node_info("main", matching)).unwrap();
+    let error = check_mainnet_nu8_height(&node_info("main", other)).unwrap_err();
+    assert!(error.to_string().contains("Mainnet NU8 activation height"), "{error}");
+}
+
+#[test]
 fn public_testnet_heights_keep_the_default_testnet() {
     let nu5 = NetworkUpgrade::Nu5.activation_height(&Network::new_default_testnet()).unwrap();
-    let info = testnet_info(json!({
-        "c2d6d0b4": { "name": "NU5", "activationheight": nu5.0, "status": "active" },
-    }));
+    let info = node_info(
+        "test",
+        json!({
+            "c2d6d0b4": { "name": "NU5", "activationheight": nu5.0, "status": "active" },
+        }),
+    );
 
     assert!(testnet_like_node(&info).unwrap().is_default_testnet());
 }
@@ -227,9 +242,12 @@ fn a_testnet_fork_follows_the_activation_heights_of_the_node() {
     let nu7 = NetworkUpgrade::Nu7.activation_height(&public).unwrap();
     // The fork moves NU7 above its public height, as a fork would add NU8 above the tip.
     let fork = Height(nu7.0 + 1000);
-    let info = testnet_info(json!({
-        "77190ad9": { "name": "NU7", "activationheight": fork.0, "status": "pending" },
-    }));
+    let info = node_info(
+        "test",
+        json!({
+            "77190ad9": { "name": "NU7", "activationheight": fork.0, "status": "pending" },
+        }),
+    );
 
     let network = testnet_like_node(&info).unwrap();
 

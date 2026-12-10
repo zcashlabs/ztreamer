@@ -211,6 +211,9 @@ impl Node for RemoteNode {
             return Ok(ControlFlow::Break(()));
         };
         let mut network = Network::try_from(NodeChain(info.chain()))?;
+        if matches!(network, Network::Mainnet) {
+            check_mainnet_nu8_height(&info)?;
+        }
         if matches!(network, Network::Testnet(_)) {
             // Both Testnet and Regtest report `chain = "test"`. Only the genesis hash
             // distinguishes a Regtest node.
@@ -350,6 +353,29 @@ impl fmt::Display for ShortError<'_> {
         let end = text.floor_char_boundary(MAX_LOG_ERROR_BYTES);
         f.write_str(&text[..end])
     }
+}
+
+/// Refuses a Mainnet node whose NU8 activation height differs from the one built into this
+/// daemon, also when only one of them has a height. The daemon serves Mainnet's consensus branch
+/// IDs from its own heights, so a mismatch would give wallets the wrong branch ID from the lower
+/// of the two heights on.
+fn check_mainnet_nu8_height(info: &GetBlockchainInfoResponse) -> Result<()> {
+    let node = info
+        .upgrades()
+        .values()
+        .map(|upgrade| upgrade.into_parts())
+        .find_map(|(upgrade, height, _)| (upgrade == NetworkUpgrade::Nu8).then_some(height));
+    let built = NetworkUpgrade::Nu8.activation_height(&Network::Mainnet);
+    if node == built {
+        return Ok(());
+    }
+    let describe = |height: Option<Height>| height.map_or("none".to_owned(), |h| h.0.to_string());
+    Err(eyre!(
+        "the remote zakura node and this ztreamerd disagree on the Mainnet NU8 activation height \
+         (node: {}, ztreamerd: {}); run a ztreamerd built with the node's Zakura release",
+        describe(node),
+        describe(built),
+    ))
 }
 
 /// Regtest with the activation heights that `info` reports, so the daemon serves the node's
