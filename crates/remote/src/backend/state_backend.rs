@@ -12,6 +12,7 @@ use zakura_chain::{
     serialization::ZcashSerialize as _,
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, Transaction, UnminedTx},
+    transparent,
 };
 use zakura_rpc::{
     client::{
@@ -295,10 +296,21 @@ fn require_address_index<'a>(
     available: bool,
     addresses: impl IntoIterator<Item = &'a TransparentAddress>,
 ) -> Result<(), BackendError> {
-    if !available && addresses.into_iter().any(TransparentAddress::is_pq) {
-        return Err(BackendError::Unimplemented(
-            "remote Zakura does not index post-quantum transparent addresses".into(),
-        ));
+    for address in addresses {
+        let Some(lock) = address.pq_lock() else {
+            continue;
+        };
+        if !available {
+            return Err(BackendError::Unimplemented(
+                "remote Zakura does not index post-quantum transparent addresses".into(),
+            ));
+        }
+        if transparent::PqParameters::from_header(lock.format, lock.scheme).is_none() {
+            return Err(BackendError::Unimplemented(format!(
+                "unsupported post-quantum transparent parameter set ({}, {})",
+                lock.format, lock.scheme
+            )));
+        }
     }
     Ok(())
 }

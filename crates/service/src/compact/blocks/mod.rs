@@ -75,7 +75,7 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<EncodedCompactBlock>, Status> {
-        let pools = PoolSelection::from_request(&request.pool_types)?;
+        let pools = PoolSelection::from_range_request(&request.pool_types, nullifiers)?;
         if pools.transparent {
             return Ok(Box::pin(
                 self.range(request, nullifiers).await?.map(|block| block.map(Into::into)),
@@ -96,7 +96,7 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<proto::CompactBlock>, Status> {
-        let pools = PoolSelection::from_request(&request.pool_types)?;
+        let pools = PoolSelection::from_range_request(&request.pool_types, nullifiers)?;
         let blocks = self
             .range_as(request, move |record: ProtobufBlockRecord| {
                 Ok(project_block(record.0, pools, nullifiers))

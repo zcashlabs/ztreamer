@@ -44,9 +44,79 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     assert!(transparent.transparent);
     assert!(!transparent.is_all());
     assert_eq!(
+        PoolSelection::from_request(&[proto::PoolType::Invalid as i32]).unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
         PoolSelection::from_request(&[99]).unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
+    assert_eq!(
+        PoolSelection::from_request(&[proto::PoolType::PqTransparent as i32]).unwrap_err().code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        PoolSelection::from_request(&[
+            proto::PoolType::Orchard as i32,
+            proto::PoolType::PqTransparent as i32,
+        ])
+        .unwrap_err()
+        .code(),
+        tonic::Code::Unimplemented
+    );
+    // Invalid pool types take precedence over UNIMPLEMENTED for PQ_TRANSPARENT.
+    assert_eq!(
+        PoolSelection::from_request(&[proto::PoolType::PqTransparent as i32, 99])
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        PoolSelection::from_request(&[
+            proto::PoolType::PqTransparent as i32,
+            proto::PoolType::Invalid as i32,
+        ])
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // GetBlockRangeNullifiers strips TRANSPARENT and PQ_TRANSPARENT first, then defaults to all
+    // shielded pools when empty.
+    for stripped_to_default in [
+        vec![],
+        vec![proto::PoolType::Transparent as i32],
+        vec![proto::PoolType::PqTransparent as i32],
+        vec![proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
+    ] {
+        let selection = PoolSelection::from_range_request(&stripped_to_default, true).unwrap();
+        assert!(selection.is_all(), "{stripped_to_default:?}");
+        assert!(!selection.transparent);
+    }
+    let orchard_nullifiers = PoolSelection::from_range_request(
+        &[
+            proto::PoolType::Transparent as i32,
+            proto::PoolType::PqTransparent as i32,
+            proto::PoolType::Orchard as i32,
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        orchard_nullifiers,
+        PoolSelection::from_request(&[proto::PoolType::Orchard as i32]).unwrap()
+    );
+    for invalid in [0, 99] {
+        assert_eq!(
+            PoolSelection::from_range_request(
+                &[proto::PoolType::PqTransparent as i32, invalid],
+                true
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 }
 
 #[test]
@@ -231,8 +301,23 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
         }
     }
     for invalid in [0, 99] {
-        assert!(PoolSelection::from_mempool_request(&[invalid]).is_err());
+        assert_eq!(
+            PoolSelection::from_mempool_request(&[invalid]).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
+    assert_eq!(
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32])
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32, 99])
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
 }
 
 #[test]

@@ -162,8 +162,6 @@ fn enforces_pqt_ua_5_rejection_matrix() {
     let mut receiver = [0u8; 33];
     receiver[0] = PQ_SCHEME_BONSAI;
     receiver[1..].copy_from_slice(&commitment);
-    let mut unknown_scheme_receiver = receiver;
-    unknown_scheme_receiver[0] = 2;
     let p2pkh = [0x11u8; 20];
 
     let invalid_cases: &[(&str, String)] = &[
@@ -183,8 +181,6 @@ fn enforces_pqt_ua_5_rejection_matrix() {
         ),
         // Pre-common#812 32-byte receiver (missing scheme byte).
         ("legacy_32_byte_pq_receiver", encode_ua_with_items("tu", &[(0x04, &commitment)])),
-        // Unknown PQ scheme byte.
-        ("unknown_pq_scheme", encode_ua_with_items("tu", &[(0x04, &unknown_scheme_receiver)])),
         // `zu` with a PQ receiver.
         ("zu_with_pq", encode_ua_with_items("zu", &[(0x04, &receiver)])),
         // Revision 0 `u` with a PQ receiver.
@@ -251,4 +247,30 @@ fn enforces_pqt_ua_5_rejection_matrix() {
         TransparentAddress::parse(&bad_pad, &Network::Mainnet),
         Err(ParseTransparentAddressError::Invalid)
     );
+}
+
+#[test]
+fn parses_and_canonicalizes_unrecognized_format_0_schemes() {
+    let commitment: [u8; 32] = std::array::from_fn(|i| 0x40 + i as u8);
+    let testnet = Network::new_default_testnet();
+    for scheme in [0u8, 2, 255] {
+        let lock = PqLock::new(0, scheme, commitment).expect("format 0 accepts any 1-byte scheme");
+        let canonical = TransparentAddress::pq(&Network::Mainnet, lock);
+        let encoded = canonical.to_string();
+        assert!(encoded.starts_with("tu1"));
+
+        let parsed = TransparentAddress::parse(&encoded, &Network::Mainnet).unwrap();
+        assert_eq!(parsed, canonical);
+        assert_eq!(parsed.pq_lock(), Some(lock));
+        assert_eq!(parsed.to_string(), encoded);
+
+        // Wrong-network HRP still fails with WrongNetwork for unrecognized schemes.
+        assert_eq!(
+            TransparentAddress::parse(&encoded, &testnet),
+            Err(ParseTransparentAddressError::WrongNetwork { hrp: "tu".into() })
+        );
+    }
+
+    // Unknown output formats are still rejected by PqLock::new.
+    assert_eq!(PqLock::new(1, 1, commitment), None);
 }
