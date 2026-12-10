@@ -73,6 +73,8 @@ This is the default mode. The zakura configuration file is optional. The embedde
 
 ztreamerd starts no node. `--remote-rpc` selects this mode, and `--replicate-from` and `--snapshot-key` need it. This mode does not serve P2P or JSON-RPC.
 
+On mainnet, ztreamerd serves consensus branch IDs from the activation heights it was built with. It refuses to start when the remote node reports a different NU8 activation height, so upgrade ztreamerd together with the node.
+
 First, ztreamerd imports sealed ranges from the one `--replicate-from` source. On mainnet, the default source is `https://snapshot.ztreamer.sh/mainnet`. On other networks without `--replicate-from`, ztreamerd skips the import and catches up directly from the remote node over JSON-RPC. The remote node verifies the import. Then ztreamerd reads the blocks above the import from the remote node, and follows its head. For each range that it seals above the import, ztreamerd writes the snapshot metadata from the remote node. Thus the Replicator and `export-snapshot` of a replica serve each sealed range. A source is:
 
 - the `http://` or `https://` base URL of a snapshot; or

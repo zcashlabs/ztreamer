@@ -50,7 +50,7 @@ jobs:
         run: |
           case "${GITHUB_REF}" in
             refs/tags/v*-nu8 | refs/tags/v*-nu8.*)
-              echo "features=bonsai-regtest" >> "$GITHUB_OUTPUT"
+              echo "features=" >> "$GITHUB_OUTPUT"
               echo "cache_scope=docker-nu8-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
               ;;
             *)

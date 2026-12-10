@@ -10,9 +10,6 @@ description = "The ztreamer daemon: the node modes, the indexing, the head follo
 workspace = true
 
 [features]
-# Does nothing: every Zakura build now carries the NU8 branch ID. Kept so build commands that
-# pass it, such as the NU8 Testnet fork's, still work.
-bonsai-regtest = []
 # Stores and serves `[2^64] * epk` for each Orchard and Ironwood action, for faster wallet trial
 # decryption. It changes the index format: an index built with it must be built again without it.
 epk-shift = ["ztreamer-index/epk-shift"]
