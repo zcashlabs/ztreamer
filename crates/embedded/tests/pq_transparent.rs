@@ -260,46 +260,42 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
 }
 
 #[tokio::test]
-async fn pq_transparent_is_disabled_on_mainnet_and_pruned_regtest() {
-    let pruned_config = Config {
+async fn pq_transparent_is_enabled_on_mainnet() {
+    let zakura_state::InitializedState { read_state: read, .. } =
+        zakura_state::init(Config::ephemeral(), &Network::Mainnet, Height::MAX, 0).await.unwrap();
+    assert!(InProcessBackend::new(read).supports_pq_transparent());
+}
+
+#[tokio::test]
+async fn pq_transparent_is_disabled_on_pruned_regtest() {
+    let config = Config {
         storage_mode: StorageMode::Pruned(PruningConfig::default()),
         checkpoint_sync: true,
         ..Config::ephemeral()
     };
-    let cases = [
-        (Network::Mainnet, Config::ephemeral(), false),
-        (Network::new_regtest(RegtestParameters::default()), pruned_config, true),
-    ];
+    let network = Network::new_regtest(RegtestParameters::default());
+    let zakura_state::InitializedState { read_state: read, .. } =
+        zakura_state::init(config, &network, Height::MAX, 0).await.unwrap();
+    let backend = InProcessBackend::new(read);
+    assert!(!backend.supports_pq_transparent());
 
-    for (network, config, skips_indexes) in cases {
-        let zakura_state::InitializedState { read_state: read, .. } =
-            zakura_state::init(config, &network, Height::MAX, 0).await.unwrap();
-        let backend = InProcessBackend::new(read);
-        assert!(!backend.supports_pq_transparent());
+    let (pq_lock, _) = bonsai_lock(0xaa);
+    let mixed = HashSet::from([
+        TransparentAddress::Legacy(Address::from_script_hash(network.t_addr_kind(), [0x11; 20])),
+        TransparentAddress::pq(&network, pq_lock),
+    ]);
+    assert!(matches!(
+        backend.address_utxos(mixed).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
 
-        let (pq_lock, _) = bonsai_lock(0xaa);
-        let mixed = HashSet::from([
-            TransparentAddress::Legacy(Address::from_script_hash(
-                network.t_addr_kind(),
-                [0x11; 20],
-            )),
-            TransparentAddress::pq(&network, pq_lock),
-        ]);
-        assert!(matches!(
-            backend.address_utxos(mixed).await.unwrap_err(),
-            BackendError::Unimplemented(_)
-        ));
-
-        if skips_indexes {
-            // Empty address sets still hit Zakura state and surface unavailable indexes.
-            assert!(matches!(
-                backend.address_balance(HashSet::new()).await.unwrap_err(),
-                BackendError::Unavailable(_)
-            ));
-            assert!(matches!(
-                backend.address_utxos(HashSet::new()).await.unwrap_err(),
-                BackendError::Unavailable(_)
-            ));
-        }
-    }
+    // Empty address sets still hit Zakura state and surface unavailable indexes.
+    assert!(matches!(
+        backend.address_balance(HashSet::new()).await.unwrap_err(),
+        BackendError::Unavailable(_)
+    ));
+    assert!(matches!(
+        backend.address_utxos(HashSet::new()).await.unwrap_err(),
+        BackendError::Unavailable(_)
+    ));
 }

@@ -59,12 +59,24 @@ async fn mock_network(
     .await
 }
 
-/// A mock mainnet node with tip `tip`. It answers other methods from `answer`.
+/// A mock mainnet node with tip `tip` and no PQ address index: it refuses the PQ probe of
+/// `connect`. It answers other methods from `answer`.
 async fn mainnet(
     tip: u32,
     answer: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
 ) -> MockNode {
-    mock_network(Network::Mainnet, tip, answer).await
+    let probe =
+        TransparentAddress::pq(&Network::Mainnet, PqLock::new(0, 1, [0; 32]).unwrap()).to_string();
+    mock_network(Network::Mainnet, tip, move |method, params| {
+        if method == "getaddressbalance" && params.to_string().contains(&probe) {
+            return Reply::Error {
+                code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                message: "Invalid address",
+            };
+        }
+        answer(method, params)
+    })
+    .await
 }
 
 async fn connect_backend(mock: &MockNode, network: Network) -> RemoteBackend {
@@ -587,14 +599,14 @@ async fn malformed_pq_utxos_are_rejected_as_unexpected() {
 }
 
 #[tokio::test]
-async fn mainnet_and_testnet_skip_pq_probe_under_provisional_policy() {
+async fn mainnet_and_testnet_probe_pq_support() {
     for network in [Network::Mainnet, Network::new_default_testnet()] {
-        let mock = mock_network(network.clone(), 5, |_, _| Reply::Close).await;
+        let mock = mock_network(network.clone(), 5, |method, _| match method {
+            "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+            _ => Reply::Close,
+        })
+        .await;
         let backend = connect_backend(&mock, network.clone()).await;
-        assert!(!backend.supports_pq_transparent(), "{network}");
-        assert!(
-            !mock.seen().iter().any(|seen| seen.body["method"] == "getaddressbalance"),
-            "{network} should not send a probe RPC",
-        );
+        assert!(backend.supports_pq_transparent(), "{network}");
     }
 }

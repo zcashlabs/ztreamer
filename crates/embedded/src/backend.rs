@@ -247,13 +247,11 @@ impl StateBackend for InProcessBackend {
         }
     }
 
-    /// Returns `true` when post-quantum transparent queries are enabled on this embedded node.
-    ///
-    /// Per the provisional `0x04` PQ receiver policy (`pqt-ua-1`), post-quantum transparent
-    /// addresses are only served on Regtest, and only while Zakura's transparent indexes are
-    /// available (pruned checkpoint sync skips those indexes).
+    /// Returns `true` when post-quantum transparent queries are enabled on this embedded node:
+    /// while Zakura's transparent indexes are available (pruned checkpoint sync skips those
+    /// indexes).
     fn supports_pq_transparent(&self) -> bool {
-        self.network().is_regtest() && self.read.db().check_transparent_indexes_available().is_ok()
+        self.read.db().check_transparent_indexes_available().is_ok()
     }
 
     async fn address_transaction_ids(
