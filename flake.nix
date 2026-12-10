@@ -18,15 +18,9 @@
       packages = eachSystem (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "ztreamerd";
-          version = "0.4.2-nu8";
+          version = "0.4.3-nu8";
           src = pkgs.lib.cleanSource ./.;
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-            outputHashes = {
-              "zakura-1.9.0" = "sha256-uGapHwCpNl+KVfC4VoohXjYgoWn7/rrWYukFAy3AP9I=";
-              "zakura-address-7.0.0-alpha.5" = "sha256-5hGug5PEo+w21K3inCrGfYlczIurMwGfmbHgccOTJjU=";
-            };
-          };
+          cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [
             protobuf
             pkg-config
