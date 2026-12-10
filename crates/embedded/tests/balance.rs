@@ -125,9 +125,10 @@ async fn streamed_balance_deduplicates_and_limits_addresses() {
             .collect();
         assert_eq!(addresses.iter().collect::<HashSet<_>>().len(), 10_001);
 
-        // Exactly 10,000 distinct addresses are allowed; duplicates at capacity are free.
-        let mut at_limit = addresses[..10_000].to_vec();
-        at_limit.extend([funded.clone(), addresses[9_999].clone()]);
+        // Exactly 10,000 messages are allowed, including duplicates that must not double-count.
+        let mut at_limit = addresses[..9_998].to_vec();
+        at_limit.extend([funded.clone(), addresses[9_997].clone()]);
+        assert_eq!(at_limit.len(), 10_000);
         let balance = client
             .get_taddress_balance_stream(tokio_stream::iter(
                 at_limit.into_iter().map(|address| proto::Address { address }),
@@ -136,7 +137,7 @@ async fn streamed_balance_deduplicates_and_limits_addresses() {
             .unwrap()
             .into_inner()
             .value_zat;
-        assert_eq!(balance, expected_balance, "duplicates at the address limit");
+        assert_eq!(balance, expected_balance, "duplicates within the address limit");
 
         // Keep the input open to require rejection as soon as the limit is exceeded.
         let over_limit =
@@ -147,6 +148,21 @@ async fn streamed_balance_deduplicates_and_limits_addresses() {
                 .await
                 .expect("over-limit stream must be rejected before the client closes it")
                 .unwrap_err();
+        assert_eq!(exhausted.code(), tonic::Code::ResourceExhausted);
+
+        // Duplicates also count toward the per-stream message cap.
+        let over_limit_duplicates = tokio_stream::iter(std::iter::repeat_n(
+            proto::Address { address: funded.clone() },
+            10_001,
+        ))
+        .chain(tokio_stream::pending());
+        let exhausted = timeout(
+            Duration::from_secs(30),
+            client.get_taddress_balance_stream(over_limit_duplicates),
+        )
+        .await
+        .expect("over-limit duplicate stream must be rejected before the client closes it")
+        .unwrap_err();
         assert_eq!(exhausted.code(), tonic::Code::ResourceExhausted);
 
         let balance = client

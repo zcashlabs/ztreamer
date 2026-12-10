@@ -12,7 +12,7 @@ use ztreamer_protocol::RpcStream;
 
 use crate::CompactService;
 
-// Bound the per-request deduplication set.
+// Bound per-request stream messages and the deduplication set.
 const MAX_BALANCE_STREAM_ADDRESSES: usize = 10_000;
 
 #[tonic::async_trait]
