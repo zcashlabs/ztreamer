@@ -33,6 +33,9 @@ const ONE_TIP_ATTEMPTS: usize = 4;
 pub struct InProcessBackend {
     read: ReadStateService,
     node: Option<NodeClient>,
+    /// Whether Zakura keeps the transparent indexes that PQ lookups read. Pruned checkpoint
+    /// sync skips them, and a database never changes that choice while it is open.
+    pq_transparent: bool,
 }
 
 impl std::fmt::Debug for InProcessBackend {
@@ -45,13 +48,15 @@ impl std::fmt::Debug for InProcessBackend {
 
 impl InProcessBackend {
     /// Chain reads only. Mempool requests fail with [`BackendError::Unavailable`].
-    pub const fn new(read: ReadStateService) -> Self {
-        Self { read, node: None }
+    pub fn new(read: ReadStateService) -> Self {
+        let pq_transparent = read.db().check_transparent_indexes_available().is_ok();
+        Self { read, node: None, pq_transparent }
     }
 
     /// Chain reads and mempool access through the node's handles.
     pub fn with_node(node: NodeClient) -> Self {
-        Self { read: node.read_state(), node: Some(node) }
+        let backend = Self::new(node.read_state());
+        Self { node: Some(node), ..backend }
     }
 
     fn node(&self) -> Result<&NodeClient, BackendError> {
@@ -248,10 +253,9 @@ impl StateBackend for InProcessBackend {
     }
 
     /// Returns `true` when post-quantum transparent queries are enabled on this embedded node:
-    /// while Zakura's transparent indexes are available (pruned checkpoint sync skips those
-    /// indexes).
+    /// when Zakura keeps its transparent indexes, as checked once when the backend is made.
     fn supports_pq_transparent(&self) -> bool {
-        self.read.db().check_transparent_indexes_available().is_ok()
+        self.pq_transparent
     }
 
     async fn address_transaction_ids(
