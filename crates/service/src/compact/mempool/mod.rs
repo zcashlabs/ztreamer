@@ -134,7 +134,8 @@ impl CompactService {
         &self,
         request: proto::GetMempoolTxRequest,
     ) -> Result<RpcStream<proto::CompactTx>, Status> {
-        let pools = PoolSelection::from_mempool_request(&request.pool_types)?;
+        let pools =
+            PoolSelection::from_mempool_request(&request.pool_types, self.pq_compact_support)?;
         let tip = self.snapshots.borrow().visible_tip;
         let snapshot = self.mempool.snapshot(tip).await?;
         if snapshot.transactions.is_empty() {
