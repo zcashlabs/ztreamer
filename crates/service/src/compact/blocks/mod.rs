@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio_stream::StreamExt;
 use tonic::Status;
+use tracing::Span;
 use zakura_chain::block;
 use ztreamer_backend::{BlockHandle, StateBackend};
 use ztreamer_chain::codec::{EncodedBlockRecord, ProtobufBlockRecord, StoredBlock};
@@ -26,18 +27,15 @@ impl CompactService {
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<proto::CompactBlock, Status> {
+        let _permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
         let (record, full) = self.block_as::<ProtobufBlockRecord>(request).await?;
-        let mut block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
+        let block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
         if !nullifiers && self.pq_compact_active_at(block.height as u32) {
             let full = match full {
                 Some(full) => full,
                 None => full_block_for(self.backend.as_ref(), &block).await?,
             };
-            add_transparent_txs(
-                &mut block,
-                full.view().transactions(),
-                TransparentOverlay::PQ_ONLY,
-            )?;
+            return overlay_transparent(block, full, TransparentOverlay::PQ_ONLY).await;
         }
         Ok(block)
     }
@@ -57,6 +55,7 @@ impl CompactService {
         {
             return self.block(request, false).await.map(Into::into);
         }
+        let _permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
         let (record, _) = self.block_as::<EncodedBlockRecord>(request).await?;
         if !nullifiers {
             return Ok(record.block);
@@ -145,7 +144,7 @@ impl CompactService {
                 .then(move |block| {
                     let backend = Arc::clone(&backend);
                     async move {
-                        let mut block = block?;
+                        let block = block?;
                         let overlay = pools.transparent_overlay(
                             nu8.is_some_and(|height| (block.height as u32) >= height),
                         );
@@ -153,8 +152,7 @@ impl CompactService {
                             return Ok(block);
                         }
                         let full = full_block_for(backend.as_ref(), &block).await?;
-                        add_transparent_txs(&mut block, full.view().transactions(), overlay)?;
-                        Ok(block)
+                        overlay_transparent(block, full, overlay).await
                     }
                 })
                 // A failed fetch does not stop the next fetch. Stop the stream at its first
@@ -301,6 +299,22 @@ async fn full_block_for(
             .map_err(|_| Status::internal("invalid compact block hash"))?,
     );
     backend.block(hash).await?.ok_or_else(|| reorganized(block.height as u32))
+}
+
+async fn overlay_transparent(
+    mut block: proto::CompactBlock,
+    full: BlockHandle,
+    overlay: TransparentOverlay,
+) -> Result<proto::CompactBlock, Status> {
+    let span = Span::current();
+    tokio::task::spawn_blocking(move || {
+        span.in_scope(|| {
+            add_transparent_txs(&mut block, full.view().transactions(), overlay)?;
+            Ok::<_, Status>(block)
+        })
+    })
+    .await
+    .map_err(|error| Status::internal(format!("transparent overlay failed: {error}")))?
 }
 
 fn range_heights(request: &proto::BlockRange) -> Result<(u32, u32), Status> {

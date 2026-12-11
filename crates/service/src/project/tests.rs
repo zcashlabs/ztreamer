@@ -606,6 +606,37 @@ fn v7_pq_overlay_and_mempool_keep_outpoint_indices_and_pool_separation() {
     assert_eq!(both_mempool[1].vout.len(), 2);
     assert_eq!(both_mempool[1].pq_vin, expected_mixed_pq_vin);
     assert_eq!(both_mempool[1].pq_vout, expected_mixed_pq_vout);
+
+    // Interleaved shielded + PQ-only linear merge preserves strict index order and shielded fields.
+    let mut interleaved = proto::CompactBlock {
+        vtx: vec![
+            proto::CompactTx {
+                index: 1,
+                txid: vec![0xaa; 32],
+                spends: vec![proto::CompactSaplingSpend { nf: vec![0xbb; 32] }],
+                ..Default::default()
+            },
+            proto::CompactTx {
+                index: 3,
+                txid: vec![0xcc; 32],
+                spends: vec![proto::CompactSaplingSpend { nf: vec![0xdd; 32] }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    add_transparent_txs(
+        &mut interleaved,
+        [&coinbase, &legacy_only, &mixed, &legacy_only, &mixed],
+        TransparentOverlay::PQ_ONLY,
+    )
+    .unwrap();
+    let indices: Vec<u64> = interleaved.vtx.iter().map(|tx| tx.index).collect();
+    assert_eq!(indices, [0, 1, 2, 3, 4]);
+    assert_eq!(interleaved.vtx[1].spends[0].nf, vec![0xbb; 32]);
+    assert_eq!(interleaved.vtx[3].spends[0].nf, vec![0xdd; 32]);
+    assert_eq!(interleaved.vtx[2].pq_vout, expected_mixed_pq_vout);
+    assert_eq!(interleaved.vtx[4].pq_vout, expected_mixed_pq_vout);
 }
 
 #[test]

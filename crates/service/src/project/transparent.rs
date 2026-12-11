@@ -25,8 +25,8 @@ impl TransparentOverlay {
     }
 }
 
-/// Overlays the selected transparent data from `transactions` onto `block`, inserting any
-/// transparent-only transactions in block-index order.
+/// Overlays the selected transparent data from `transactions` onto `block`, merging any
+/// transparent-only transactions in block-index order in linear time.
 pub(crate) fn add_transparent_txs<'a>(
     block: &mut proto::CompactBlock,
     transactions: impl IntoIterator<Item = &'a transaction::Transaction>,
@@ -35,12 +35,23 @@ pub(crate) fn add_transparent_txs<'a>(
     if overlay.is_empty() {
         return Ok(());
     }
+    let existing = std::mem::take(&mut block.vtx);
+    let mut merged = Vec::with_capacity(existing.len());
+    let mut existing = existing.into_iter().peekable();
     for (index, tx) in transactions.into_iter().enumerate() {
+        let index = index as u64;
+        while existing.peek().is_some_and(|compact| compact.index < index) {
+            merged.push(existing.next().expect("peeked transaction exists"));
+        }
+        let existing_tx = existing.next_if(|compact| compact.index == index);
         let (vin, vout) =
             if overlay.legacy { legacy_transparent_io(tx) } else { (Vec::new(), Vec::new()) };
         let (pq_vin, pq_vout) =
             if overlay.pq { pq_transparent_io(tx)? } else { (Vec::new(), Vec::new()) };
         if vin.is_empty() && vout.is_empty() && pq_vin.is_empty() && pq_vout.is_empty() {
+            if let Some(compact) = existing_tx {
+                merged.push(compact);
+            }
             continue;
         }
         let fee = match tx {
@@ -49,23 +60,12 @@ pub(crate) fn add_transparent_txs<'a>(
             }
             _ => 0,
         };
-        let index = index as u64;
-        let position = match block.vtx.binary_search_by_key(&index, |tx| tx.index) {
-            Ok(position) => position,
-            Err(position) => {
-                block.vtx.insert(
-                    position,
-                    proto::CompactTx {
-                        index,
-                        txid: tx.hash().0.to_vec(),
-                        fee,
-                        ..Default::default()
-                    },
-                );
-                position
-            }
-        };
-        let compact = &mut block.vtx[position];
+        let mut compact = existing_tx.unwrap_or_else(|| proto::CompactTx {
+            index,
+            txid: tx.hash().0.to_vec(),
+            fee,
+            ..Default::default()
+        });
         if compact.fee == 0 {
             compact.fee = fee;
         }
@@ -77,7 +77,10 @@ pub(crate) fn add_transparent_txs<'a>(
             compact.pq_vin = pq_vin;
             compact.pq_vout = pq_vout;
         }
+        merged.push(compact);
     }
+    merged.extend(existing);
+    block.vtx = merged;
     Ok(())
 }
 

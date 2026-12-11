@@ -901,4 +901,30 @@ async fn pq_compact_support_serves_on_demand_pq_data_from_nu8_onward() {
 
     // Sanity check: transaction bytes serialize cleanly (ensuring the test vector is valid wire).
     assert!(!tx_mempool.zcash_serialize_to_vec().unwrap().is_empty());
+
+    // UnaryBlock limit = 1 succeeds on the post-NU8 PQ GetBlock path (no double permit acquire).
+    let single_slot = enabled
+        .clone()
+        .with_work_limits(crate::WorkLimits::default().with_unary_block(NonZeroUsize::new(1)));
+    let single_block =
+        single_slot.get_block(at_height(3)).await.unwrap().into_inner().into_decoded().unwrap();
+    assert_eq!(single_block.vtx.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unary_block_lookups_enforce_shared_work_admission() {
+    let ctx = EphemeralService::sealed_through(5).await;
+    let service = ctx
+        .service
+        .with_work_limits(crate::WorkLimits::default().with_unary_block(NonZeroUsize::new(1)))
+        .with_pq_compact_support(true);
+    let _held = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
+
+    for result in
+        [service.get_block(at_height(3)).await, service.get_block_nullifiers(at_height(3)).await]
+    {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("unary-block"), "{}", error.message());
+    }
 }
