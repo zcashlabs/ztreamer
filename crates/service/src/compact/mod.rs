@@ -62,6 +62,7 @@ pub struct CompactService {
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     ping_enabled: bool,
+    pq_compact_support: bool,
 }
 
 impl std::fmt::Debug for CompactService {
@@ -69,6 +70,7 @@ impl std::fmt::Debug for CompactService {
         f.debug_struct("CompactService")
             .field("chain_name", &self.chain_name)
             .field("ping_enabled", &self.ping_enabled)
+            .field("pq_compact_support", &self.pq_compact_support)
             .finish_non_exhaustive()
     }
 }
@@ -95,12 +97,21 @@ impl CompactService {
             subtree_roots: Arc::default(),
             mempool,
             ping_enabled: false,
+            pq_compact_support: false,
         }
     }
 
     /// Answers `Ping` when `enabled` is set. Testing only.
     pub const fn with_ping_enabled(mut self, enabled: bool) -> Self {
         self.ping_enabled = enabled;
+        self
+    }
+
+    /// Serves `CompactTx.pqVin` and `CompactTx.pqVout` on demand from the node in `GetBlock`,
+    /// `GetBlockRange`, and `GetMempoolTx`, and sets `LightdInfo.pqCompactSupport` when `enabled`
+    /// is set. Off by default.
+    pub const fn with_pq_compact_support(mut self, enabled: bool) -> Self {
+        self.pq_compact_support = enabled;
         self
     }
 
@@ -228,9 +239,15 @@ impl CompactService {
             upgrade_height: next_upgrade.map_or(0, |(height, _)| u64::from(height.0)),
             lightwallet_protocol_version: "v0.7.0-pq.1".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
-            pq_compact_support: false,
+            pq_compact_support: self.pq_compact_support,
             ..Default::default()
         }
+    }
+
+    /// The first height on this network that can carry v7 post-quantum transparent inputs and
+    /// outputs, or `None` when NU8 is not scheduled.
+    pub(crate) fn nu8_activation_height(&self) -> Option<u32> {
+        NetworkUpgrade::Nu8.activation_height(&self.backend.network()).map(|height| height.0)
     }
 
     /// Answers `Ping`. Fails with `UNIMPLEMENTED` unless ping is enabled.
