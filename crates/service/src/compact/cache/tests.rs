@@ -450,7 +450,8 @@ async fn tx_cache_does_not_retain_in_flight_tx_across_deep_recovery() {
     entered.notified().await;
 
     // Entering recovery while the pre-recovery fetch is in flight: a request arriving during
-    // recovery must bypass single-flight and not join the pre-recovery flight.
+    // recovery must fail closed with UNAVAILABLE instead of joining the pre-recovery flight or
+    // bypassing admission.
     ctx.follower.begin_recovery();
     backend.insert_tx(
         tx_id,
@@ -464,9 +465,9 @@ async fn tx_cache_does_not_retain_in_flight_tx_across_deep_recovery() {
         tokio::time::timeout(Duration::from_secs(2), ctx.service.transaction(tx_filter(tx_id)))
             .await
             .unwrap()
-            .unwrap();
-    assert_eq!(during_recovery.data, vec![0x22; 32]);
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+            .unwrap_err();
+    assert_eq!(during_recovery.code(), tonic::Code::Unavailable);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
 
     // Recovery finishes before the pre-recovery fetch returns: the pre-recovery caller must fail
     // with UNAVAILABLE rather than delivering or caching pre-recovery data.
@@ -479,10 +480,49 @@ async fn tx_cache_does_not_retain_in_flight_tx_across_deep_recovery() {
     // Next request fetches and caches the post-recovery transaction cleanly.
     let after = ctx.service.transaction(tx_filter(tx_id)).await.unwrap();
     assert_eq!(after.data, vec![0x22; 32]);
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
     let cached = ctx.service.transaction(tx_filter(tx_id)).await.unwrap();
     assert_eq!(cached.data, vec![0x22; 32]);
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tx_cache_disabled_still_coalesces_misses_under_bounded_admission() {
+    let backend = CountingTreeBackend::default();
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+    let service = ctx.service.with_cache_config(CacheConfig::disabled());
+
+    let tx_id = transaction::Hash([0x99; 32]);
+    backend.insert_tx(
+        tx_id,
+        RawMinedTransaction {
+            data: vec![0x77; 32],
+            height: block::Height(10),
+            block_hash: Some(hash(10)),
+        },
+    );
+
+    let (entered, release) = backend.set_gate();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let svc = service.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            svc.transaction(tx_filter(tx_id)).await.unwrap()
+        }));
+    }
+    entered.notified().await;
+    release.notify_waiters();
+    for handle in handles {
+        assert_eq!(handle.await.unwrap().data, vec![0x77; 32]);
+    }
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
