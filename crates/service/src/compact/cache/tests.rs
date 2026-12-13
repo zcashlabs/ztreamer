@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::RangeInclusive,
     sync::{
         Arc, Mutex,
@@ -19,8 +19,8 @@ use zakura_chain::{
     transaction::{self, Transaction, UnminedTx},
 };
 use ztreamer_backend::{
-    AddressUtxo, BackendError, BlockHandle, MinedTransaction, StandardFee, StateBackend,
-    Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, BackendError, BlockHandle, MinedTransaction, RawMinedTransaction, StandardFee,
+    StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
 };
 use ztreamer_chain::{codec::TreeSizes, test_utils::record};
 use ztreamer_protocol::proto;
@@ -32,14 +32,19 @@ type GateSlot = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
 
 #[derive(Clone, Debug, Default)]
 struct CountingTreeBackend {
+    txs: Arc<Mutex<HashMap<transaction::Hash, RawMinedTransaction>>>,
     tree_state: TreeState,
     sapling_subtrees: Arc<Mutex<Subtrees<SaplingNode>>>,
+    tx_calls: Arc<AtomicUsize>,
     tree_calls: Arc<AtomicUsize>,
     subtree_calls: Arc<AtomicUsize>,
     gate: GateSlot,
 }
 
 impl CountingTreeBackend {
+    fn insert_tx(&self, txid: transaction::Hash, raw: RawMinedTransaction) {
+        self.txs.lock().unwrap().insert(txid, raw);
+    }
     fn set_gate(&self) -> (Arc<Notify>, Arc<Notify>) {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -78,6 +83,14 @@ impl StateBackend for CountingTreeBackend {
         _hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
         Ok(None)
+    }
+    async fn raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        self.tx_calls.fetch_add(1, Ordering::SeqCst);
+        self.wait_gate().await;
+        Ok(self.txs.lock().unwrap().get(&hash).cloned())
     }
     async fn tree_state(&self, _hash: block::Hash) -> Result<TreeState, BackendError> {
         self.tree_calls.fetch_add(1, Ordering::SeqCst);
@@ -264,4 +277,145 @@ async fn subtree_roots_skips_backend_on_forward_extension_without_new_subtree() 
     ctx.follower.publish_head(ctx.state, vol).unwrap();
     let _ = ctx.service.subtree_roots(req).await.unwrap();
     assert_eq!(backend.subtree_calls.load(Ordering::SeqCst), 1);
+}
+
+fn tx_filter(txid: transaction::Hash) -> proto::TxFilter {
+    proto::TxFilter { block: None, index: 0, hash: txid.0.to_vec() }
+}
+
+#[tokio::test]
+async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep_reorg() {
+    let backend = CountingTreeBackend::default();
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+
+    let tx_fin = transaction::Hash([1; 32]);
+    let tx_unfin = transaction::Hash([2; 32]);
+    backend.insert_tx(
+        tx_fin,
+        RawMinedTransaction { data: vec![0xaa; 64], height: block::Height(10), block_hash: None },
+    );
+    backend.insert_tx(
+        tx_unfin,
+        RawMinedTransaction {
+            data: vec![0xbb; 64],
+            height: block::Height(145),
+            block_hash: Some(hash(145)),
+        },
+    );
+
+    // Concurrent misses for a finalized tx coalesce into one backend call.
+    let (entered, release) = backend.set_gate();
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let svc = ctx.service.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            svc.transaction(tx_filter(tx_fin)).await.unwrap()
+        }));
+    }
+    entered.notified().await;
+    release.notify_waiters();
+    for handle in handles {
+        let reply = handle.await.unwrap();
+        assert_eq!(reply.height, 10);
+        assert_eq!(reply.data, vec![0xaa; 64]);
+    }
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent finalized read hits RAM with zero backend calls.
+    assert_eq!(ctx.service.transaction(tx_filter(tx_fin)).await.unwrap().height, 10);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
+
+    // Non-finalized transactions (> durable_tip - SEAL_DEPTH) are never cached.
+    assert_eq!(ctx.service.transaction(tx_filter(tx_unfin)).await.unwrap().height, 145);
+    assert_eq!(ctx.service.transaction(tx_filter(tx_unfin)).await.unwrap().height, 145);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
+
+    // Deep reorg recovery advances deep_reorg_epoch and invalidates finalized entries.
+    let older = ctx.service.snapshot();
+    ctx.follower.begin_recovery();
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+    assert_eq!(ctx.service.transaction(tx_filter(tx_fin)).await.unwrap().height, 10);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 4);
+
+    // Stale snapshot must miss without evicting the newer deep-reorg entry.
+    let newer = ctx.service.snapshot();
+    let standalone = TransactionCache::new(64 * 1024);
+    let _ = standalone
+        .get_or_fetch(
+            tx_fin,
+            || newer.clone(),
+            || async {
+                Ok(Some(RawMinedTransaction {
+                    data: vec![1; 32],
+                    height: block::Height(10),
+                    block_hash: None,
+                }))
+            },
+        )
+        .await
+        .unwrap();
+    assert!(standalone.get(&tx_fin, &older).is_none());
+    assert_eq!(standalone.len(), 1);
+    assert_eq!(standalone.get(&tx_fin, &newer).unwrap().height, 10);
+
+    // Byte budget eviction stays within configured limit.
+    let small = TransactionCache::new(700);
+    for i in 0u8..8 {
+        let id = transaction::Hash([10 + i; 32]);
+        let _ = small
+            .get_or_fetch(
+                id,
+                || newer.clone(),
+                || async move {
+                    Ok(Some(RawMinedTransaction {
+                        data: vec![i; 64],
+                        height: block::Height(5),
+                        block_hash: None,
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(small.bytes() <= 700);
+    assert!(small.len() <= 2);
+}
+
+#[tokio::test]
+async fn tx_cache_retries_negative_lookup_when_tip_advances_mid_flight() {
+    let backend = CountingTreeBackend::default();
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+
+    let tx_new = transaction::Hash([0x55; 32]);
+    let (entered, release) = backend.set_gate();
+    let caller = {
+        let svc = ctx.service.clone();
+        tokio::spawn(async move { svc.transaction(tx_filter(tx_new)).await })
+    };
+    entered.notified().await;
+    backend.insert_tx(
+        tx_new,
+        RawMinedTransaction { data: vec![0xcc; 32], height: block::Height(151), block_hash: None },
+    );
+    ctx.follower
+        .publish_head(ctx.state, (141..=151).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+    release.notify_waiters();
+
+    let reply = caller.await.unwrap().unwrap();
+    assert_eq!(reply.height, 151);
+    assert_eq!(reply.data, vec![0xcc; 32]);
 }

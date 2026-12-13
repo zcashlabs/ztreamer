@@ -1,0 +1,267 @@
+//! Byte-budgeted LRU cache for finalized consensus-serialized mined transactions.
+//!
+//! Only transactions at or below `durable_tip - SEAL_DEPTH` are cached. Finalized transactions
+//! cannot be orphaned by ordinary reorgs or stale head sources, so validity depends only on
+//! `snapshot.ready` and `snapshot.deep_reorg_epoch`.
+
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use lru::LruCache;
+use tonic::Status;
+use zakura_chain::transaction;
+use ztreamer_backend::RawMinedTransaction;
+use ztreamer_index::index::BlockId;
+use ztreamer_protocol::proto;
+use ztreamer_sync::head::ServingSnapshot;
+
+use super::{SingleFlight, finalized_height};
+use crate::metrics::CacheMetrics;
+
+/// Realistic per-entry overhead estimate (32-byte key + hash bucket + LRU node pointers + Arc
+/// header + [`CachedTransaction`] fields) for byte accounting.
+const ENTRY_OVERHEAD_BYTES: usize = 256;
+
+type TxFlightValue = Result<Option<(Arc<[u8]>, u32)>, Status>;
+
+/// Byte-budgeted LRU cache of finalized consensus-serialized mined transactions with
+/// snapshot-scoped single-flight miss coalescing.
+#[derive(Debug)]
+pub(crate) struct TransactionCache {
+    max_bytes: usize,
+    entries: Mutex<TxLru>,
+    flights: SingleFlight<TxFlightKey, TxFlightValue>,
+    metrics: CacheMetrics,
+}
+
+impl TransactionCache {
+    /// Creates an empty transaction cache bounded to `max_bytes`. Passing `0` disables caching.
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            entries: Mutex::new(TxLru { map: LruCache::unbounded(), bytes: 0 }),
+            flights: SingleFlight::default(),
+            metrics: CacheMetrics::new("tx"),
+        }
+    }
+
+    /// Returns a cached finalized transaction if it is valid for `snapshot`.
+    pub(crate) fn get(
+        &self,
+        hash: &transaction::Hash,
+        snapshot: &ServingSnapshot,
+    ) -> Option<proto::RawTransaction> {
+        self.get_arc(hash, snapshot).map(|(data, height)| proto::RawTransaction {
+            data: data.to_vec(),
+            height: u64::from(height),
+        })
+    }
+
+    /// Looks up `hash` in the cache, or runs `fetch` under snapshot-scoped single-flight
+    /// coalescing on a miss and caches answers at finalized heights.
+    pub(crate) async fn get_or_fetch<S, F, Fut>(
+        &self,
+        hash: transaction::Hash,
+        current_snapshot: S,
+        fetch: F,
+    ) -> Result<Option<proto::RawTransaction>, Status>
+    where
+        S: Fn() -> ServingSnapshot,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
+    {
+        for attempt in 0..2 {
+            let snapshot = current_snapshot();
+            if let Some(hit) = self.get(&hash, &snapshot) {
+                self.metrics.hit();
+                return Ok(Some(hit));
+            }
+            if self.max_bytes == 0 {
+                return fetch().await.map(|maybe| {
+                    maybe.map(|raw| proto::RawTransaction {
+                        data: raw.data,
+                        height: u64::from(raw.height.0),
+                    })
+                });
+            }
+            self.metrics.miss();
+            let flight_key = TxFlightKey::new(hash, &snapshot);
+            let outcome = self
+                .flights
+                .run(flight_key, || async {
+                    if let Some(hit) = self.get_arc(&hash, &snapshot) {
+                        return Ok(Some(hit));
+                    }
+                    let Some(raw) = fetch().await? else {
+                        return Ok(None);
+                    };
+                    let data: Arc<[u8]> = raw.data.into();
+                    let height = raw.height.0;
+                    let post_snapshot = current_snapshot();
+                    if post_snapshot.ready
+                        && finalized_height(&post_snapshot)
+                            .is_some_and(|finalized| height <= finalized)
+                    {
+                        self.insert_entry(
+                            hash,
+                            CachedTransaction {
+                                data: Arc::clone(&data),
+                                height,
+                                deep_reorg_epoch: post_snapshot.deep_reorg_epoch,
+                            },
+                        );
+                    }
+                    Ok(Some((data, height)))
+                })
+                .await?;
+            match outcome {
+                Some((data, height)) => {
+                    return Ok(Some(proto::RawTransaction {
+                        data: data.to_vec(),
+                        height: u64::from(height),
+                    }));
+                }
+                None => {
+                    // Retry once if a new tip or deep recovery landed during a negative fetch
+                    // (for example a mempool-to-mined transition).
+                    let after = current_snapshot();
+                    let chain_moved = after.visible_tip != snapshot.visible_tip
+                        || after.deep_reorg_epoch != snapshot.deep_reorg_epoch;
+                    if attempt == 0 && chain_moved {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn get_arc(
+        &self,
+        hash: &transaction::Hash,
+        snapshot: &ServingSnapshot,
+    ) -> Option<(Arc<[u8]>, u32)> {
+        if self.max_bytes == 0 || !snapshot.ready {
+            return None;
+        }
+        let entry = {
+            let mut lru = self.lock();
+            lru.map.get(hash).cloned()?
+        };
+        if entry.deep_reorg_epoch == snapshot.deep_reorg_epoch {
+            return Some((Arc::clone(&entry.data), entry.height));
+        }
+        // Only evict entries from strictly older deep-reorg epochs; a reader holding a stale
+        // snapshot must miss without evicting a fresh entry.
+        if entry.deep_reorg_epoch < snapshot.deep_reorg_epoch {
+            let evicted = {
+                let mut lru = self.lock();
+                if lru.map.peek(hash).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+                    lru.map.pop(hash).inspect(|removed| {
+                        lru.bytes = lru.bytes.saturating_sub(removed.accounted_bytes());
+                        self.metrics.set_bytes(lru.bytes);
+                        self.metrics.evictions(1);
+                    })
+                } else {
+                    None
+                }
+            };
+            drop(evicted);
+        }
+        None
+    }
+
+    fn insert_entry(&self, hash: transaction::Hash, entry: CachedTransaction) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let cost = entry.accounted_bytes();
+        if cost > self.max_bytes {
+            return;
+        }
+        let entry = Arc::new(entry);
+        let mut dropped = Vec::new();
+        let (total_bytes, evictions) = {
+            let mut lru = self.lock();
+            if lru
+                .map
+                .peek(&hash)
+                .is_some_and(|existing| entry.deep_reorg_epoch < existing.deep_reorg_epoch)
+            {
+                return;
+            }
+            if let Some(previous) = lru.map.pop(&hash) {
+                lru.bytes = lru.bytes.saturating_sub(previous.accounted_bytes());
+                dropped.push(previous);
+            }
+            let mut evictions = 0u64;
+            while lru.bytes.saturating_add(cost) > self.max_bytes {
+                let Some((_, evicted)) = lru.map.pop_lru() else {
+                    break;
+                };
+                lru.bytes = lru.bytes.saturating_sub(evicted.accounted_bytes());
+                evictions += 1;
+                dropped.push(evicted);
+            }
+            lru.bytes = lru.bytes.saturating_add(cost);
+            lru.map.put(hash, entry);
+            (lru.bytes, evictions)
+        };
+        drop(dropped);
+        self.metrics.set_bytes(total_bytes);
+        self.metrics.evictions(evictions);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TxLru> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lock().map.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.lock().bytes
+    }
+}
+
+#[derive(Debug)]
+struct TxLru {
+    map: LruCache<transaction::Hash, Arc<CachedTransaction>>,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct TxFlightKey {
+    hash: transaction::Hash,
+    visible_tip: Option<BlockId>,
+    deep_reorg_epoch: u64,
+}
+
+impl TxFlightKey {
+    const fn new(hash: transaction::Hash, snapshot: &ServingSnapshot) -> Self {
+        Self {
+            hash,
+            visible_tip: snapshot.visible_tip,
+            deep_reorg_epoch: snapshot.deep_reorg_epoch,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedTransaction {
+    data: Arc<[u8]>,
+    height: u32,
+    deep_reorg_epoch: u64,
+}
+
+impl CachedTransaction {
+    fn accounted_bytes(&self) -> usize {
+        self.data.len().saturating_add(ENTRY_OVERHEAD_BYTES)
+    }
+}

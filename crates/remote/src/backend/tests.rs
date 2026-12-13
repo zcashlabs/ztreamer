@@ -185,6 +185,21 @@ async fn transaction_parses_the_verbose_answer() {
     assert!(matches!(error, BackendError::Unexpected(_)), "{error}");
 }
 
+#[tokio::test]
+async fn raw_transaction_rejects_trailing_bytes() {
+    let block = block_1();
+    let coinbase = block.transactions[0].clone();
+    let id = coinbase.hash();
+    let mut object = transaction_object(&coinbase, Some(block::Height(1)));
+    let hex_with_trailing = format!("{}deadbeef", object["hex"].as_str().unwrap());
+    object["hex"] = Value::String(hex_with_trailing);
+
+    let mock = mainnet(1, move |_, _| Reply::Result(object.clone())).await;
+    let backend = backend(&mock).await;
+    let error = backend.raw_transaction(id).await.unwrap_err();
+    assert!(matches!(&error, BackendError::Unexpected(msg) if msg.contains("trailing")), "{error}");
+}
+
 /// The verbose `getrawtransaction` answer for `transaction`, mined at `height` or in the
 /// mempool.
 fn transaction_object(transaction: &Arc<Transaction>, height: Option<block::Height>) -> Value {

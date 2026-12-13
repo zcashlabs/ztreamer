@@ -8,7 +8,6 @@ use tracing::Span;
 use zakura_chain::{
     block,
     parameters::{ConsensusBranchId, NetworkUpgrade},
-    serialization::ZcashSerialize,
     transaction,
 };
 
@@ -26,7 +25,7 @@ mod mempool;
 mod tree;
 pub(crate) mod work_limit;
 
-pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES};
+pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_MEMPOOL,
     DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS, DEFAULT_MAX_CONCURRENT_RANGES,
@@ -36,7 +35,7 @@ pub use work_limit::{
 };
 
 use self::{
-    cache::TreeStateCache,
+    cache::{TransactionCache, TreeStateCache},
     mempool::MempoolCache,
     tree::SubtreeRootCache,
     work_limit::{WorkClass, WorkLimit, WorkLimiters},
@@ -62,6 +61,7 @@ pub struct CompactService {
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
     work_limits: WorkLimiters,
+    tx_cache: Arc<TransactionCache>,
     tree_state_cache: Arc<TreeStateCache>,
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
@@ -97,6 +97,7 @@ impl CompactService {
             backend,
             node_version: Arc::default(),
             work_limits: WorkLimiters::default(),
+            tx_cache: Arc::new(TransactionCache::new(caches.tx_cache_bytes)),
             tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
             subtree_roots: Arc::default(),
             mempool,
@@ -107,6 +108,7 @@ impl CompactService {
     /// Configures the sizes of the in-memory RPC caches across all clones made after this call.
     /// The default is [`CacheConfig::default`].
     pub fn with_cache_config(mut self, config: CacheConfig) -> Self {
+        self.tx_cache = Arc::new(TransactionCache::new(config.tx_cache_bytes));
         self.tree_state_cache = Arc::new(TreeStateCache::new(config.tree_state_entries));
         self
     }
@@ -282,19 +284,13 @@ impl CompactService {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<proto::RawTransaction>, Status> {
-        self.backend
-            .transaction(hash)
-            .await?
-            .map(|mined| {
-                Ok(proto::RawTransaction {
-                    data: mined
-                        .transaction
-                        .zcash_serialize_to_vec()
-                        .map_err(|error| Status::internal(error.to_string()))?,
-                    height: u64::from(mined.height.0),
-                })
-            })
-            .transpose()
+        self.tx_cache
+            .get_or_fetch(
+                hash,
+                || self.snapshot(),
+                || async { self.backend.raw_transaction(hash).await.map_err(Status::from) },
+            )
+            .await
     }
 }
 

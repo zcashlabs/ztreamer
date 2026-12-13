@@ -1,6 +1,7 @@
 //! Bounded, reorg-safe in-memory RPC caches and single-flight coalescing for
 //! [`CompactService`](super::CompactService).
 
+mod transaction;
 mod tree_state;
 
 use std::{
@@ -17,7 +18,13 @@ use zakura_chain::block as zblock;
 use ztreamer_index::index::SEAL_DEPTH;
 use ztreamer_sync::head::ServingSnapshot;
 
-pub(crate) use self::tree_state::{TreeStateCache, TreeStateSource};
+pub(crate) use self::{
+    transaction::TransactionCache,
+    tree_state::{TreeStateCache, TreeStateSource},
+};
+
+/// Default byte budget for the finalized mined transaction cache (64 MiB).
+pub const DEFAULT_TX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default entry capacity for the `GetTreeState` / `GetLatestTreeState` response cache
 /// (worst-case ~24–27 MiB when every entry carries active Sapling, Orchard, and Ironwood
@@ -36,23 +43,36 @@ const SINGLE_FLIGHT_SHRINK_CAPACITY: usize = 64;
 
 /// Size limits for the in-memory RPC caches of [`CompactService`](super::CompactService).
 ///
-/// Setting an entry count to `0` disables that cache.
+/// Setting a byte budget or entry count to `0` disables that cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheConfig {
+    /// Byte budget for cached finalized mined transactions (`GetTransaction` and
+    /// `GetTaddressTransactions`).
+    pub tx_cache_bytes: usize,
     /// Maximum number of cached `TreeState` responses (`GetTreeState` and `GetLatestTreeState`).
     pub tree_state_entries: usize,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        Self { tree_state_entries: DEFAULT_TREE_STATE_CACHE_ENTRIES }
+        Self {
+            tx_cache_bytes: DEFAULT_TX_CACHE_BYTES,
+            tree_state_entries: DEFAULT_TREE_STATE_CACHE_ENTRIES,
+        }
     }
 }
 
 impl CacheConfig {
     /// Disables every optional in-memory RPC cache.
     pub const fn disabled() -> Self {
-        Self { tree_state_entries: 0 }
+        Self { tx_cache_bytes: 0, tree_state_entries: 0 }
+    }
+
+    /// Sets the finalized mined transaction cache byte budget. `0` disables it.
+    #[must_use]
+    pub const fn with_tx_cache_bytes(mut self, bytes: usize) -> Self {
+        self.tx_cache_bytes = bytes;
+        self
     }
 
     /// Sets the maximum number of cached `TreeState` entries. `0` disables it.
