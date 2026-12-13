@@ -11,7 +11,7 @@ use std::{
 
 use lru::LruCache;
 use tonic::Status;
-use zakura_chain::transaction;
+use zakura_chain::{block, transaction};
 use ztreamer_backend::RawMinedTransaction;
 use ztreamer_index::index::BlockId;
 use ztreamer_protocol::proto;
@@ -60,17 +60,22 @@ impl TransactionCache {
     }
 
     /// Looks up `hash` in the cache, or runs `fetch` under snapshot-scoped single-flight
-    /// coalescing on a miss and caches answers at finalized heights.
-    pub(crate) async fn get_or_fetch<S, F, Fut>(
+    /// coalescing on a miss and caches answers whose height was already finalized before `fetch`
+    /// began, whose `deep_reorg_epoch` remained unchanged across the fetch, and whose `block_hash`
+    /// (when supplied by the backend) matches the canonical index block at that height.
+    pub(crate) async fn get_or_fetch<S, F, Fut, V, VFut>(
         &self,
         hash: transaction::Hash,
         current_snapshot: S,
         fetch: F,
+        verify_block: V,
     ) -> Result<Option<proto::RawTransaction>, Status>
     where
         S: Fn() -> ServingSnapshot,
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
+        V: Fn(u32, block::Hash, ServingSnapshot) -> VFut,
+        VFut: Future<Output = bool>,
     {
         for attempt in 0..2 {
             let snapshot = current_snapshot();
@@ -99,23 +104,42 @@ impl TransactionCache {
                     };
                     let data: Arc<[u8]> = raw.data.into();
                     let height = raw.height.0;
+                    let pre_finalized = snapshot.ready
+                        && finalized_height(&snapshot).is_some_and(|finalized| height <= finalized);
                     let post_snapshot = current_snapshot();
-                    if post_snapshot.ready
-                        && finalized_height(&post_snapshot)
-                            .is_some_and(|finalized| height <= finalized)
-                    {
-                        self.insert_entry(
-                            hash,
-                            CachedTransaction {
-                                data: Arc::clone(&data),
-                                height,
-                                deep_reorg_epoch: post_snapshot.deep_reorg_epoch,
-                            },
-                        );
+                    let epoch_stable = post_snapshot.ready
+                        && post_snapshot.deep_reorg_epoch == snapshot.deep_reorg_epoch;
+                    let canonical = if pre_finalized && epoch_stable {
+                        match raw.block_hash {
+                            Some(block_hash) => {
+                                verify_block(height, block_hash, snapshot.clone()).await
+                            }
+                            None => true,
+                        }
+                    } else {
+                        false
+                    };
+                    if canonical {
+                        let final_snapshot = current_snapshot();
+                        if final_snapshot.ready
+                            && final_snapshot.deep_reorg_epoch == snapshot.deep_reorg_epoch
+                        {
+                            self.insert_entry(
+                                hash,
+                                CachedTransaction {
+                                    data: Arc::clone(&data),
+                                    height,
+                                    deep_reorg_epoch: snapshot.deep_reorg_epoch,
+                                },
+                            );
+                        }
                     }
                     Ok(Some((data, height)))
                 })
-                .await?;
+                .await
+                .map_err(|_| {
+                    Status::unavailable("too many concurrent transaction requests; retry shortly")
+                })??;
             match outcome {
                 Some((data, height)) => {
                     return Ok(Some(proto::RawTransaction {

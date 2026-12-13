@@ -13,7 +13,7 @@ use zakura_chain::{
 
 use ztreamer_backend::StateBackend;
 
-use ztreamer_chain::codec::StoredBlock;
+use ztreamer_chain::codec::{RecordHeader, StoredBlock};
 use ztreamer_index::index::Index;
 use ztreamer_protocol::{RpcStream, proto};
 use ztreamer_sync::head::ServingSnapshot;
@@ -289,8 +289,32 @@ impl CompactService {
                 hash,
                 || self.snapshot(),
                 || async { self.backend.raw_transaction(hash).await.map_err(Status::from) },
+                |height, block_hash, snapshot| {
+                    self.is_canonical_block(height, block_hash, snapshot)
+                },
             )
             .await
+    }
+
+    async fn is_canonical_block(
+        &self,
+        height: u32,
+        block_hash: block::Hash,
+        snapshot: ServingSnapshot,
+    ) -> bool {
+        let index = Arc::clone(&self.index);
+        let generation = snapshot.generation;
+        let span = Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                index
+                    .snapshot(generation)
+                    .and_then(|reader| reader.block::<RecordHeader>(height))
+                    .is_ok_and(|header| header.hash == block_hash)
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 

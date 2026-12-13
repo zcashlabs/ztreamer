@@ -23,6 +23,7 @@ use ztreamer_backend::{
     StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
 };
 use ztreamer_chain::{codec::TreeSizes, test_utils::record};
+use ztreamer_index::index::BlockId;
 use ztreamer_protocol::proto;
 
 use super::*;
@@ -360,6 +361,7 @@ async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep
                     block_hash: None,
                 }))
             },
+            |_, _, _| async { true },
         )
         .await
         .unwrap();
@@ -382,6 +384,7 @@ async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep
                         block_hash: None,
                     }))
                 },
+                |_, _, _| async { true },
             )
             .await
             .unwrap();
@@ -418,4 +421,188 @@ async fn tx_cache_retries_negative_lookup_when_tip_advances_mid_flight() {
     let reply = caller.await.unwrap().unwrap();
     assert_eq!(reply.height, 151);
     assert_eq!(reply.data, vec![0xcc; 32]);
+}
+
+#[tokio::test]
+async fn tx_cache_does_not_retain_in_flight_tx_across_deep_recovery() {
+    let backend = CountingTreeBackend::default();
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+
+    let tx_id = transaction::Hash([0x66; 32]);
+    backend.insert_tx(
+        tx_id,
+        RawMinedTransaction {
+            data: vec![0x11; 32],
+            height: block::Height(10),
+            block_hash: Some(hash(10)),
+        },
+    );
+
+    let (entered, release) = backend.set_gate();
+    let caller = {
+        let svc = ctx.service.clone();
+        tokio::spawn(async move { svc.transaction(tx_filter(tx_id)).await.unwrap() })
+    };
+    entered.notified().await;
+
+    // Deep recovery finishes while the pre-recovery fetch is still in flight.
+    ctx.follower.begin_recovery();
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+    release.notify_waiters();
+    assert_eq!(caller.await.unwrap().data, vec![0x11; 32]);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
+
+    // Next request must miss and fetch the post-recovery transaction rather than serving the
+    // pre-recovery answer stamped with the new epoch.
+    backend.insert_tx(
+        tx_id,
+        RawMinedTransaction {
+            data: vec![0x22; 32],
+            height: block::Height(10),
+            block_hash: Some(hash(10)),
+        },
+    );
+    let after = ctx.service.transaction(tx_filter(tx_id)).await.unwrap();
+    assert_eq!(after.data, vec![0x22; 32]);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tx_cache_does_not_admit_unfinalized_tx_when_chain_advances_mid_fetch() {
+    let backend = CountingTreeBackend::default();
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+
+    // At snapshot time durable_tip is 140 (finalized <= 40), so height 145 is unfinalized.
+    let tx_orphan = transaction::Hash([0x77; 32]);
+    backend.insert_tx(
+        tx_orphan,
+        RawMinedTransaction { data: vec![0x33; 32], height: block::Height(145), block_hash: None },
+    );
+
+    let (entered, release) = backend.set_gate();
+    let caller = {
+        let svc = ctx.service.clone();
+        tokio::spawn(async move { svc.transaction(tx_filter(tx_orphan)).await.unwrap() })
+    };
+    entered.notified().await;
+
+    // Advance durable_tip past 145 + SEAL_DEPTH without bumping deep_reorg_epoch.
+    let committed = ctx
+        .index
+        .replace_mutable_suffix(
+            ctx.state.generation(),
+            BlockId::new(140, hash(140)),
+            (141..=250).map(|h| record(h, Vec::new())).collect(),
+            None,
+        )
+        .unwrap();
+    ctx.follower.publish_head(committed, Vec::new()).unwrap();
+    release.notify_waiters();
+    assert_eq!(caller.await.unwrap().height, 145);
+
+    // Because height 145 was not finalized before the fetch started, the cache must not retain it.
+    backend.txs.lock().unwrap().remove(&tx_orphan);
+    let status = ctx.service.transaction(tx_filter(tx_orphan)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::NotFound);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tx_cache_verifies_canonical_block_hash_before_caching() {
+    let backend = CountingTreeBackend::default();
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+
+    let tx_bad = transaction::Hash([0x88; 32]);
+    let tx_good = transaction::Hash([0x89; 32]);
+    let mut wrong_hash = hash(10);
+    wrong_hash.0[0] ^= 0xff;
+    backend.insert_tx(
+        tx_bad,
+        RawMinedTransaction {
+            data: vec![0x44; 32],
+            height: block::Height(10),
+            block_hash: Some(wrong_hash),
+        },
+    );
+    backend.insert_tx(
+        tx_good,
+        RawMinedTransaction {
+            data: vec![0x55; 32],
+            height: block::Height(10),
+            block_hash: Some(hash(10)),
+        },
+    );
+
+    // Mismatched block_hash is served once but never cached.
+    assert_eq!(ctx.service.transaction(tx_filter(tx_bad)).await.unwrap().height, 10);
+    assert_eq!(ctx.service.transaction(tx_filter(tx_bad)).await.unwrap().height, 10);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+
+    // Matching canonical block_hash is cached.
+    assert_eq!(ctx.service.transaction(tx_filter(tx_good)).await.unwrap().height, 10);
+    assert_eq!(ctx.service.transaction(tx_filter(tx_good)).await.unwrap().height, 10);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
+    let flights = Arc::new(SingleFlight::<u32, u32>::with_limits(1, 1, Duration::from_millis(40)));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    // Occupy the single leader slot with key 1.
+    let leader = {
+        let flights = Arc::clone(&flights);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            flights
+                .run(1, || async move {
+                    entered.notify_waiters();
+                    release.notified().await;
+                    100
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    // A waiter joining the active key 1 bypasses leader admission and still coalesces.
+    let coalesced = {
+        let flights = Arc::clone(&flights);
+        tokio::spawn(async move { flights.run(1, || async { 999 }).await })
+    };
+
+    // Key 2 occupies the single waiter slot while waiting for key 1.
+    let queued = {
+        let flights = Arc::clone(&flights);
+        tokio::spawn(async move { flights.run(2, || async { 200 }).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // Key 3 exceeds max_waiters and fails fast immediately with FlightSaturated.
+    assert_eq!(flights.run(3, || async { 300 }).await, Err(FlightSaturated));
+
+    // Key 2 times out after admit_timeout and releases its waiter slot.
+    assert_eq!(queued.await.unwrap(), Err(FlightSaturated));
+
+    // Releasing key 1 delivers the coalesced value and restores leader admission.
+    release.notify_waiters();
+    assert_eq!(leader.await.unwrap(), Ok(100));
+    assert_eq!(coalesced.await.unwrap(), Ok(100));
+    assert_eq!(flights.run(3, || async { 300 }).await, Ok(300));
 }
