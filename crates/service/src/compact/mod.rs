@@ -35,7 +35,7 @@ pub use work_limit::{
 };
 
 use self::{
-    cache::{TransactionCache, TreeStateCache},
+    cache::{BlockCheck, TransactionCache, TreeStateCache},
     mempool::MempoolCache,
     tree::SubtreeRootCache,
     work_limit::{WorkClass, WorkLimit, WorkLimiters},
@@ -290,31 +290,35 @@ impl CompactService {
                 || self.snapshot(),
                 || async { self.backend.raw_transaction(hash).await.map_err(Status::from) },
                 |height, block_hash, snapshot| {
-                    self.is_canonical_block(height, block_hash, snapshot)
+                    self.check_canonical_block(height, block_hash, snapshot)
                 },
             )
             .await
     }
 
-    async fn is_canonical_block(
+    async fn check_canonical_block(
         &self,
         height: u32,
         block_hash: block::Hash,
         snapshot: ServingSnapshot,
-    ) -> bool {
+    ) -> BlockCheck {
         let index = Arc::clone(&self.index);
         let generation = snapshot.generation;
         let span = Span::current();
         tokio::task::spawn_blocking(move || {
             span.in_scope(|| {
-                index
+                match index
                     .snapshot(generation)
                     .and_then(|reader| reader.block::<RecordHeader>(height))
-                    .is_ok_and(|header| header.hash == block_hash)
+                {
+                    Ok(header) if header.hash == block_hash => BlockCheck::Canonical,
+                    Ok(_) => BlockCheck::Mismatch,
+                    Err(_) => BlockCheck::Unknown,
+                }
             })
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(BlockCheck::Unknown)
     }
 }
 

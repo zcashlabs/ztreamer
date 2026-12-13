@@ -25,7 +25,7 @@ use ztreamer_sync::head::ServingSnapshot;
 use super::work_limit::WORK_ADMISSION_TIMEOUT;
 
 pub(crate) use self::{
-    transaction::TransactionCache,
+    transaction::{BlockCheck, TransactionCache},
     tree_state::{TreeStateCache, TreeStateSource},
 };
 
@@ -44,6 +44,10 @@ const MAX_IN_FLIGHT_LEADERS: usize = 256;
 /// Maximum number of distinct-key callers allowed to queue waiting for a leader slot before new
 /// distinct misses fail fast with [`FlightSaturated`].
 const MAX_WAITING_LEADERS: usize = 256;
+
+/// Maximum number of concurrent callers allowed to coalesce onto active in-flight keys before
+/// additional same-key waiters fail fast with [`FlightSaturated`].
+const MAX_COALESCED_WAITERS: usize = 256;
 
 /// Error returned by [`SingleFlight::run`] when distinct-key miss admission is saturated or times
 /// out waiting for a leader slot.
@@ -150,23 +154,31 @@ impl FinalizedHeights {
 /// Cancel-safe single-flight coalescer keyed by `K`.
 ///
 /// Concurrent callers for the same key share one in-flight future. Distinct concurrent leaders are
-/// bounded by `max_leaders` and the queue waiting for a leader slot is bounded in both depth
-/// (`max_waiters`) and wait duration (`admit_timeout`), so a flood of unique misses fails fast
-/// instead of accumulating unbounded waiters. Waiters joining an already-active key bypass leader
-/// admission. If the leader is cancelled before finishing, its RAII guard drops the channel and
-/// removes the key so waiting callers wake up and retry.
+/// bounded by `max_leaders`, the queue waiting for a leader slot is bounded in both depth
+/// (`max_waiters`) and wait duration (`admit_timeout`), and concurrent same-key waiters coalescing
+/// onto active leaders are bounded by `max_coalesced`, so floods of either unique or duplicate
+/// misses fail fast instead of amplifying memory or queueing unboundedly. If the leader is
+/// cancelled before finishing, its RAII guard drops the channel and removes the key so waiting
+/// callers wake up and retry.
 #[derive(Debug)]
 pub(crate) struct SingleFlight<K, V> {
     in_flight: Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
     leaders: Semaphore,
     waiting: AtomicUsize,
     max_waiters: usize,
+    coalesced: AtomicUsize,
+    max_coalesced: usize,
     admit_timeout: Duration,
 }
 
 impl<K, V> Default for SingleFlight<K, V> {
     fn default() -> Self {
-        Self::with_limits(MAX_IN_FLIGHT_LEADERS, MAX_WAITING_LEADERS, WORK_ADMISSION_TIMEOUT)
+        Self::with_limits(
+            MAX_IN_FLIGHT_LEADERS,
+            MAX_WAITING_LEADERS,
+            MAX_COALESCED_WAITERS,
+            WORK_ADMISSION_TIMEOUT,
+        )
     }
 }
 
@@ -174,6 +186,7 @@ impl<K, V> SingleFlight<K, V> {
     pub(crate) fn with_limits(
         max_leaders: usize,
         max_waiters: usize,
+        max_coalesced: usize,
         admit_timeout: Duration,
     ) -> Self {
         Self {
@@ -181,6 +194,8 @@ impl<K, V> SingleFlight<K, V> {
             leaders: Semaphore::new(max_leaders),
             waiting: AtomicUsize::new(0),
             max_waiters,
+            coalesced: AtomicUsize::new(0),
+            max_coalesced,
             admit_timeout,
         }
     }
@@ -233,6 +248,8 @@ where
         loop {
             let existing = self.lock().get(&key).cloned();
             if let Some(mut rx) = existing {
+                let _coalesced = WaiterGuard::try_enter(&self.coalesced, self.max_coalesced)
+                    .ok_or(FlightSaturated)?;
                 if let Some(value) = wait_for_leader(&mut rx).await {
                     return Ok(value);
                 }
@@ -261,6 +278,8 @@ where
                 }
                 FlightRole::Waiter(mut rx) => {
                     drop(permit);
+                    let _coalesced = WaiterGuard::try_enter(&self.coalesced, self.max_coalesced)
+                        .ok_or(FlightSaturated)?;
                     if let Some(value) = wait_for_leader(&mut rx).await {
                         return Ok(value);
                     }

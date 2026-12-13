@@ -24,6 +24,17 @@ use crate::metrics::CacheMetrics;
 /// header + [`CachedTransaction`] fields) for byte accounting.
 const ENTRY_OVERHEAD_BYTES: usize = 256;
 
+/// Outcome of verifying a backend-supplied block hash against the canonical LMDB index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BlockCheck {
+    /// The indexed block header at the reported height has the exact same hash.
+    Canonical,
+    /// The indexed block header at the reported height has a different hash.
+    Mismatch,
+    /// The index could not be read at that snapshot generation; do not cache.
+    Unknown,
+}
+
 type TxFlightValue = Result<Option<(Arc<[u8]>, u32)>, Status>;
 
 /// Byte-budgeted LRU cache of finalized consensus-serialized mined transactions with
@@ -63,6 +74,11 @@ impl TransactionCache {
     /// coalescing on a miss and caches answers whose height was already finalized before `fetch`
     /// began, whose `deep_reorg_epoch` remained unchanged across the fetch, and whose `block_hash`
     /// (when supplied by the backend) matches the canonical index block at that height.
+    ///
+    /// When the cache is disabled or deep reorg recovery is active (`!snapshot.ready`), bypasses
+    /// both the cache and single-flight coalescing so recovery requests never join pre-recovery
+    /// flights. Fails with `UNAVAILABLE` if recovery occurs mid-fetch or if the backend's block
+    /// hash conflicts with the canonical index.
     pub(crate) async fn get_or_fetch<S, F, Fut, V, VFut>(
         &self,
         hash: transaction::Hash,
@@ -75,21 +91,21 @@ impl TransactionCache {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
         V: Fn(u32, block::Hash, ServingSnapshot) -> VFut,
-        VFut: Future<Output = bool>,
+        VFut: Future<Output = BlockCheck>,
     {
         for attempt in 0..2 {
             let snapshot = current_snapshot();
-            if let Some(hit) = self.get(&hash, &snapshot) {
-                self.metrics.hit();
-                return Ok(Some(hit));
-            }
-            if self.max_bytes == 0 {
+            if self.max_bytes == 0 || !snapshot.ready {
                 return fetch().await.map(|maybe| {
                     maybe.map(|raw| proto::RawTransaction {
                         data: raw.data,
                         height: u64::from(raw.height.0),
                     })
                 });
+            }
+            if let Some(hit) = self.get(&hash, &snapshot) {
+                self.metrics.hit();
+                return Ok(Some(hit));
             }
             self.metrics.miss();
             let flight_key = TxFlightKey::new(hash, &snapshot);
@@ -104,26 +120,40 @@ impl TransactionCache {
                     };
                     let data: Arc<[u8]> = raw.data.into();
                     let height = raw.height.0;
-                    let pre_finalized = snapshot.ready
-                        && finalized_height(&snapshot).is_some_and(|finalized| height <= finalized);
                     let post_snapshot = current_snapshot();
-                    let epoch_stable = post_snapshot.ready
-                        && post_snapshot.deep_reorg_epoch == snapshot.deep_reorg_epoch;
-                    let canonical = if pre_finalized && epoch_stable {
-                        match raw.block_hash {
+                    if !post_snapshot.ready
+                        || post_snapshot.deep_reorg_epoch != snapshot.deep_reorg_epoch
+                    {
+                        return Err(Status::unavailable(
+                            "chain reorganized while fetching transaction; retry",
+                        ));
+                    }
+                    let pre_finalized =
+                        finalized_height(&snapshot).is_some_and(|finalized| height <= finalized);
+                    if pre_finalized {
+                        let cacheable = match raw.block_hash {
                             Some(block_hash) => {
-                                verify_block(height, block_hash, snapshot.clone()).await
+                                match verify_block(height, block_hash, snapshot.clone()).await {
+                                    BlockCheck::Canonical => true,
+                                    BlockCheck::Mismatch => {
+                                        return Err(Status::unavailable(
+                                            "transaction block hash does not match indexed canonical chain",
+                                        ));
+                                    }
+                                    BlockCheck::Unknown => false,
+                                }
                             }
                             None => true,
-                        }
-                    } else {
-                        false
-                    };
-                    if canonical {
+                        };
                         let final_snapshot = current_snapshot();
-                        if final_snapshot.ready
-                            && final_snapshot.deep_reorg_epoch == snapshot.deep_reorg_epoch
+                        if !final_snapshot.ready
+                            || final_snapshot.deep_reorg_epoch != snapshot.deep_reorg_epoch
                         {
+                            return Err(Status::unavailable(
+                                "chain reorganized while fetching transaction; retry",
+                            ));
+                        }
+                        if cacheable {
                             self.insert_entry(
                                 hash,
                                 CachedTransaction {

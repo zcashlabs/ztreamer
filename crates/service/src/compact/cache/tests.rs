@@ -361,7 +361,7 @@ async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep
                     block_hash: None,
                 }))
             },
-            |_, _, _| async { true },
+            |_, _, _| async { BlockCheck::Canonical },
         )
         .await
         .unwrap();
@@ -384,7 +384,7 @@ async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep
                         block_hash: None,
                     }))
                 },
-                |_, _, _| async { true },
+                |_, _, _| async { BlockCheck::Canonical },
             )
             .await
             .unwrap();
@@ -445,21 +445,13 @@ async fn tx_cache_does_not_retain_in_flight_tx_across_deep_recovery() {
     let (entered, release) = backend.set_gate();
     let caller = {
         let svc = ctx.service.clone();
-        tokio::spawn(async move { svc.transaction(tx_filter(tx_id)).await.unwrap() })
+        tokio::spawn(async move { svc.transaction(tx_filter(tx_id)).await })
     };
     entered.notified().await;
 
-    // Deep recovery finishes while the pre-recovery fetch is still in flight.
+    // Entering recovery while the pre-recovery fetch is in flight: a request arriving during
+    // recovery must bypass single-flight and not join the pre-recovery flight.
     ctx.follower.begin_recovery();
-    ctx.follower
-        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
-        .unwrap();
-    release.notify_waiters();
-    assert_eq!(caller.await.unwrap().data, vec![0x11; 32]);
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
-
-    // Next request must miss and fetch the post-recovery transaction rather than serving the
-    // pre-recovery answer stamped with the new epoch.
     backend.insert_tx(
         tx_id,
         RawMinedTransaction {
@@ -468,9 +460,29 @@ async fn tx_cache_does_not_retain_in_flight_tx_across_deep_recovery() {
             block_hash: Some(hash(10)),
         },
     );
+    let during_recovery =
+        tokio::time::timeout(Duration::from_secs(2), ctx.service.transaction(tx_filter(tx_id)))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(during_recovery.data, vec![0x22; 32]);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+
+    // Recovery finishes before the pre-recovery fetch returns: the pre-recovery caller must fail
+    // with UNAVAILABLE rather than delivering or caching pre-recovery data.
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+    release.notify_waiters();
+    assert_eq!(caller.await.unwrap().unwrap_err().code(), tonic::Code::Unavailable);
+
+    // Next request fetches and caches the post-recovery transaction cleanly.
     let after = ctx.service.transaction(tx_filter(tx_id)).await.unwrap();
     assert_eq!(after.data, vec![0x22; 32]);
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
+    let cached = ctx.service.transaction(tx_filter(tx_id)).await.unwrap();
+    assert_eq!(cached.data, vec![0x22; 32]);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -547,12 +559,18 @@ async fn tx_cache_verifies_canonical_block_hash_before_caching() {
         },
     );
 
-    // Mismatched block_hash is served once but never cached.
-    assert_eq!(ctx.service.transaction(tx_filter(tx_bad)).await.unwrap().height, 10);
-    assert_eq!(ctx.service.transaction(tx_filter(tx_bad)).await.unwrap().height, 10);
+    // Mismatched block_hash fails with UNAVAILABLE and is never cached.
+    assert_eq!(
+        ctx.service.transaction(tx_filter(tx_bad)).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(
+        ctx.service.transaction(tx_filter(tx_bad)).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
     assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
 
-    // Matching canonical block_hash is cached.
+    // Matching canonical block_hash is served and cached.
     assert_eq!(ctx.service.transaction(tx_filter(tx_good)).await.unwrap().height, 10);
     assert_eq!(ctx.service.transaction(tx_filter(tx_good)).await.unwrap().height, 10);
     assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
@@ -560,7 +578,8 @@ async fn tx_cache_verifies_canonical_block_hash_before_caching() {
 
 #[tokio::test]
 async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
-    let flights = Arc::new(SingleFlight::<u32, u32>::with_limits(1, 1, Duration::from_millis(40)));
+    let flights =
+        Arc::new(SingleFlight::<u32, u32>::with_limits(1, 1, 1, Duration::from_millis(40)));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
 
@@ -581,18 +600,21 @@ async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
     };
     entered.notified().await;
 
-    // A waiter joining the active key 1 bypasses leader admission and still coalesces.
+    // A waiter joining the active key 1 occupies the single coalesced waiter slot.
     let coalesced = {
         let flights = Arc::clone(&flights);
         tokio::spawn(async move { flights.run(1, || async { 999 }).await })
     };
 
-    // Key 2 occupies the single waiter slot while waiting for key 1.
+    // Key 2 occupies the single distinct-key waiter slot while waiting for key 1.
     let queued = {
         let flights = Arc::clone(&flights);
         tokio::spawn(async move { flights.run(2, || async { 200 }).await })
     };
     tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // A second same-key waiter exceeds max_coalesced and fails fast immediately.
+    assert_eq!(flights.run(1, || async { 888 }).await, Err(FlightSaturated));
 
     // Key 3 exceeds max_waiters and fails fast immediately with FlightSaturated.
     assert_eq!(flights.run(3, || async { 300 }).await, Err(FlightSaturated));
