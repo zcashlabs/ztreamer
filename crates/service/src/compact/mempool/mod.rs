@@ -142,16 +142,16 @@ impl CompactService {
         if snapshot.transactions.is_empty() {
             return Ok(Box::pin(tokio_stream::iter(std::iter::empty())));
         }
+        // Move the permit into the blocking conversion so cancelled requests keep their slot until
+        // compaction exits, and release it once the response is materialized so slow readers
+        // cannot pin mempool permits via HTTP/2 backpressure.
         let compact = permit
-            .spawn_blocking(move || {
+            .into_spawn_blocking(move || {
                 mempool_compact(&snapshot, pools, &request.exclude_txid_suffixes)
             })
             .await
             .map_err(|error| Status::internal(format!("mempool conversion failed: {error}")))??;
-        Ok(Box::pin(tokio_stream::iter(compact.into_iter().map(move |tx| {
-            let _ = &permit;
-            Ok(tx)
-        }))))
+        Ok(Box::pin(tokio_stream::iter(compact.into_iter().map(Ok))))
     }
 }
 

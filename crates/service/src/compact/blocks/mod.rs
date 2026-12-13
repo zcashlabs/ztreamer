@@ -35,7 +35,7 @@ impl CompactService {
                 Some(full) => full,
                 None => full_block_for(self.backend.as_ref(), &block).await?,
             };
-            return overlay_transparent(block, full, TransparentOverlay::PQ_ONLY, &permit).await;
+            return overlay_transparent(block, full, TransparentOverlay::PQ_ONLY, permit).await;
         }
         Ok(block)
     }
@@ -158,7 +158,7 @@ impl CompactService {
                             return Ok(block);
                         }
                         let full = full_block_for(backend.as_ref(), &block).await?;
-                        overlay_transparent(block, full, overlay, &permit).await
+                        overlay_transparent(block, full, overlay, permit).await
                     }
                 })
                 // A failed fetch does not stop the next fetch. Stop the stream at its first
@@ -313,10 +313,10 @@ async fn overlay_transparent(
     mut block: proto::CompactBlock,
     full: BlockHandle,
     overlay: TransparentOverlay,
-    permit: &WorkPermit,
+    permit: WorkPermit,
 ) -> Result<proto::CompactBlock, Status> {
     permit
-        .spawn_blocking(move || {
+        .into_spawn_blocking(move || {
             add_transparent_txs(&mut block, full.view().transactions(), overlay)?;
             Ok::<_, Status>(block)
         })

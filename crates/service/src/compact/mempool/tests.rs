@@ -591,14 +591,11 @@ async fn mempool_tx_enforces_shared_work_admission() {
     }
     assert_eq!(backend.calls(), 0);
 
-    // Once free, the response stream holds its slot until dropped.
+    // Once free, the permit is released after blocking conversion finishes, so an unconsumed
+    // response stream cannot pin mempool admission slots under slow-reader backpressure.
     drop(held);
-    let stream = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
-    let busy = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.err().unwrap();
-    assert_eq!(busy.code(), tonic::Code::Unavailable);
-    assert!(busy.message().contains("mempool"), "{}", busy.message());
-
-    drop(stream);
+    let unconsumed = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    let started = tokio::time::Instant::now();
     let items: Vec<_> = enabled
         .mempool_tx(proto::GetMempoolTxRequest::default())
         .await
@@ -606,5 +603,9 @@ async fn mempool_tx_enforces_shared_work_admission() {
         .map(Result::unwrap)
         .collect()
         .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(items.len(), 1);
+
+    let first_items: Vec<_> = unconsumed.map(Result::unwrap).collect().await;
+    assert_eq!(first_items.len(), 1);
 }
