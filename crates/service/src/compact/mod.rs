@@ -4,7 +4,6 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 use tokio::sync::watch;
 use tonic::Status;
-use tracing::Span;
 use zakura_chain::{
     block,
     parameters::{ConsensusBranchId, NetworkUpgrade},
@@ -36,7 +35,7 @@ pub use work_limit::{
 use self::{
     mempool::MempoolCache,
     tree::SubtreeRootCache,
-    work_limit::{WorkClass, WorkLimit, WorkLimiters},
+    work_limit::{WorkClass, WorkLimit, WorkLimiters, WorkPermit},
 };
 
 /// The node version that `GetLightdInfo` reports.
@@ -166,7 +165,7 @@ impl CompactService {
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
         let key = BlockKey::try_from(request)?;
-        self.indexed_record_as(&snapshot, key).await
+        self.indexed_record_as(&snapshot, key, &WorkPermit::unlimited()).await
     }
 
     /// The block that `key` names, from the volatile head or the index at the generation of
@@ -175,6 +174,7 @@ impl CompactService {
         &self,
         snapshot: &ServingSnapshot,
         key: BlockKey,
+        permit: &WorkPermit,
     ) -> Result<T, Status> {
         let volatile = match key {
             BlockKey::Height(height) => snapshot.volatile(height),
@@ -188,20 +188,18 @@ impl CompactService {
         }
         let index = Arc::clone(&self.index);
         let generation = snapshot.generation;
-        let span = Span::current();
-        tokio::task::spawn_blocking(move || {
-            span.in_scope(|| {
+        permit
+            .spawn_blocking(move || {
                 let index = index.snapshot(generation)?;
                 match key {
                     BlockKey::Height(height) => index.block(height).map(Some),
                     BlockKey::Hash(hash) => index.block_by_hash(hash),
                 }
             })
-        })
-        .await
-        .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
-        .map_err(Status::from)?
-        .ok_or_else(|| Status::not_found("block is not in the indexed canonical chain"))
+            .await
+            .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
+            .map_err(Status::from)?
+            .ok_or_else(|| Status::not_found("block is not in the indexed canonical chain"))
     }
 
     /// Answers `GetLatestBlock`.

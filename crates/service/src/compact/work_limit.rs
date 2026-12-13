@@ -15,6 +15,7 @@ use std::{
 
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    task::JoinHandle,
     time::Instant,
 };
 use tonic::Status;
@@ -93,14 +94,16 @@ impl WorkLimit {
         Self { class, slots, metrics }
     }
 
-    /// Waits up to [`WORK_ADMISSION_TIMEOUT`] for a slot. The caller holds the permit until its
-    /// work ends or its response stream is dropped. Returns `Ok(None)` when there is no limit.
-    pub(crate) async fn admit(&self) -> Result<Option<OwnedSemaphorePermit>, Status> {
+    /// Waits up to [`WORK_ADMISSION_TIMEOUT`] for a slot. The caller holds the returned
+    /// [`WorkPermit`] until its work ends or its response stream is dropped, and clones it into
+    /// any blocking tasks spawned on its behalf. Returns an unlimited permit when there is no
+    /// limit.
+    pub(crate) async fn admit(&self) -> Result<WorkPermit, Status> {
         let Some(slots) = &self.slots else {
-            return Ok(None);
+            return Ok(WorkPermit::unlimited());
         };
         match Arc::clone(&slots.semaphore).try_acquire_owned() {
-            Ok(permit) => return Ok(Some(permit)),
+            Ok(permit) => return Ok(WorkPermit::limited(permit)),
             Err(TryAcquireError::Closed) => return Err(self.reject_closed()),
             Err(TryAcquireError::NoPermits) => {}
         }
@@ -119,7 +122,7 @@ impl WorkLimit {
             )
             .await
             {
-                Ok(Ok(permit)) => Ok(Some(permit)),
+                Ok(Ok(permit)) => Ok(WorkPermit::limited(permit)),
                 Ok(Err(_)) => {
                     Span::current().record("otel.status_code", "ERROR");
                     Span::current().record("otel.status_description", "work pool is closed");
@@ -157,6 +160,47 @@ impl WorkLimit {
         self.metrics.rejected();
         tracing::warn!(work_class = self.class.label(), "work admission pool is closed");
         Status::unavailable(format!("{} request pool is closed", self.class.display_name()))
+    }
+}
+
+/// Shared handle to an acquired [`WorkLimit`] slot, or a no-op handle when the class is
+/// unlimited.
+///
+/// Cloning the handle keeps the semaphore slot held until the request, its response stream, and
+/// any blocking tasks spawned through [`Self::spawn_blocking`] have all dropped their clones.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkPermit {
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl WorkPermit {
+    fn limited(permit: OwnedSemaphorePermit) -> Self {
+        Self { _permit: Some(Arc::new(permit)) }
+    }
+
+    /// A no-op handle for paths that do not hold a work-admission slot.
+    pub(crate) const fn unlimited() -> Self {
+        Self { _permit: None }
+    }
+
+    /// Runs `work` on Tokio's blocking pool under the current tracing span while holding a clone
+    /// of this permit until the closure finishes, even if the awaiting future is cancelled.
+    pub(crate) fn spawn_blocking<F, R>(&self, work: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let permit = self.clone();
+        let span = Span::current();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            span.in_scope(work)
+        })
+    }
+
+    #[cfg(test)]
+    const fn is_limited(&self) -> bool {
+        self._permit.is_some()
     }
 }
 
@@ -246,9 +290,9 @@ impl WorkClass {
 /// clones of a service. `None` sets no limit for a class. Start from [`Self::default`] and
 /// override individual classes with the `with_*` builders.
 ///
-/// Currently [`Self::ranges`] and [`Self::unary_block`] are enforced by `CompactService`; the
-/// remaining classes are defined here for follow-up changes that wire them into their handlers
-/// and CLI flags.
+/// Currently [`Self::ranges`], [`Self::mempool`], and [`Self::unary_block`] are enforced by
+/// `CompactService`; the remaining classes are defined here for follow-up changes that wire them
+/// into their handlers and CLI flags.
 ///
 /// ```
 /// use std::num::NonZeroUsize;
@@ -467,8 +511,8 @@ mod tests {
 
         let first = limiter.admit().await.unwrap();
         let second = clone.admit().await.unwrap();
-        assert!(first.is_some());
-        assert!(second.is_some());
+        assert!(first.is_limited());
+        assert!(second.is_limited());
 
         let waiting = clone.admit();
         tokio::pin!(waiting);
@@ -484,14 +528,54 @@ mod tests {
             .await
             .expect("dropping a permit frees a slot")
             .unwrap();
-        assert!(third.is_some());
+        assert!(third.is_limited());
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_holds_permit_after_caller_drops() {
+        let limiter = WorkLimit::new(WorkClass::Ranges, NonZeroUsize::new(1));
+        let permit = limiter.admit().await.unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let handle = permit.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            release_rx.recv().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        started_rx.await.unwrap();
+        // Simulate a cancelled RPC dropping both the request's permit and its JoinHandle.
+        drop(permit);
+        drop(handle);
+
+        let waiting = limiter.admit();
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| {
+                Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+            })
+            .await,
+            "detached blocking task must keep holding the admission slot"
+        );
+
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+
+        let next = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("slot frees once detached blocking task exits")
+            .unwrap();
+        assert!(next.is_limited());
     }
 
     #[tokio::test(start_paused = true)]
     async fn full_limit_times_out_with_unavailable_and_names_each_class() {
         for class in ALL_CLASSES {
             let limiter = WorkLimit::new(class, NonZeroUsize::new(1));
-            let _held = limiter.admit().await.unwrap().expect("limited class returns a permit");
+            let _held = limiter.admit().await.unwrap();
+            assert!(_held.is_limited());
 
             let started = tokio::time::Instant::now();
             let error = limiter.admit().await.unwrap_err();
@@ -508,7 +592,7 @@ mod tests {
     async fn unlimited_admits_immediately_without_a_permit() {
         let limiter = WorkLimit::new(WorkClass::UnaryBlock, None);
         for _ in 0..8 {
-            assert!(limiter.admit().await.unwrap().is_none());
+            assert!(!limiter.admit().await.unwrap().is_limited());
         }
     }
 
@@ -534,7 +618,9 @@ mod tests {
         let _tree_held = service.work_limit(WorkClass::TreeState).admit().await.unwrap();
         let _block_a = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
         let _block_b = clone.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
-        assert!(service.work_limit(WorkClass::SendTransaction).admit().await.unwrap().is_none());
+        assert!(
+            !service.work_limit(WorkClass::SendTransaction).admit().await.unwrap().is_limited()
+        );
 
         let error = clone.work_limit(WorkClass::MempoolStream).admit().await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
