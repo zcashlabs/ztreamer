@@ -27,8 +27,41 @@ impl CompactService {
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<proto::CompactBlock, Status> {
+        let key = BlockKey::try_from(request)?;
+        self.block_by_key(key, nullifiers).await
+    }
+
+    /// Answers `GetBlock`, or `GetBlockNullifiers` when `nullifiers` is set.
+    pub async fn encoded_block(
+        &self,
+        request: proto::BlockId,
+        nullifiers: bool,
+    ) -> Result<EncodedCompactBlock, Status> {
+        let key = BlockKey::try_from(request)?;
+        let pre_nu8_height =
+            matches!(key, BlockKey::Height(height) if !self.pq_compact_active_at(height));
+        if !nullifiers
+            && self.pq_compact_support
+            && self.nu8_activation_height().is_some()
+            && !pre_nu8_height
+        {
+            return self.block_by_key(key, false).await.map(Into::into);
+        }
         let permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
-        let (record, full) = self.block_as::<ProtobufBlockRecord>(request, &permit).await?;
+        let (record, _) = self.block_as::<EncodedBlockRecord>(key, &permit).await?;
+        if !nullifiers {
+            return Ok(record.block);
+        }
+        PoolSelection::ALL_SHIELDED.project_encoded_block(&record.block, true)
+    }
+
+    async fn block_by_key(
+        &self,
+        key: BlockKey,
+        nullifiers: bool,
+    ) -> Result<proto::CompactBlock, Status> {
+        let permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
+        let (record, full) = self.block_as::<ProtobufBlockRecord>(key, &permit).await?;
         let block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
         if !nullifiers && self.pq_compact_active_at(block.height as u32) {
             let full = match full {
@@ -40,31 +73,8 @@ impl CompactService {
         Ok(block)
     }
 
-    /// Answers `GetBlock`, or `GetBlockNullifiers` when `nullifiers` is set.
-    pub async fn encoded_block(
-        &self,
-        request: proto::BlockId,
-        nullifiers: bool,
-    ) -> Result<EncodedCompactBlock, Status> {
-        let pre_nu8_height = request.hash.is_empty()
-            && u32::try_from(request.height).is_ok_and(|height| !self.pq_compact_active_at(height));
-        if !nullifiers
-            && self.pq_compact_support
-            && self.nu8_activation_height().is_some()
-            && !pre_nu8_height
-        {
-            return self.block(request, false).await.map(Into::into);
-        }
-        let permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
-        let (record, _) = self.block_as::<EncodedBlockRecord>(request, &permit).await?;
-        if !nullifiers {
-            return Ok(record.block);
-        }
-        PoolSelection::ALL_SHIELDED.project_encoded_block(&record.block, true)
-    }
-
-    /// The block that `request` names, as `T`, plus the full block handle when it was fetched
-    /// from the node above the visible tip.
+    /// The block that `key` names, as `T`, plus the full block handle when it was fetched from the
+    /// node above the visible tip.
     ///
     /// A height above the visible tip comes from the node, as lightwalletd serves a block that
     /// is not in its cache. A stale head source does not stop this: the block comes from the
@@ -72,12 +82,12 @@ impl CompactService {
     /// a hash included, comes from the volatile head or the index.
     async fn block_as<T: StoredBlock + Send + 'static>(
         &self,
-        request: proto::BlockId,
+        key: BlockKey,
         permit: &WorkPermit,
     ) -> Result<(T, Option<BlockHandle>), Status> {
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
-        match BlockKey::try_from(request)? {
+        match key {
             BlockKey::Height(height)
                 if snapshot.visible_tip.is_none_or(|tip| height > tip.height) =>
             {

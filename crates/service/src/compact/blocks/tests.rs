@@ -920,6 +920,27 @@ async fn unary_block_lookups_enforce_shared_work_admission() {
         .with_pq_compact_support(true);
     let _held = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
 
+    // Malformed BlockId values fail immediately with INVALID_ARGUMENT without queuing.
+    let started = tokio::time::Instant::now();
+    for bad in [
+        proto::BlockId { height: 0, hash: vec![0xaa; 64] },
+        proto::BlockId { height: u64::MAX, hash: Vec::new() },
+    ] {
+        assert_eq!(
+            service.get_block(Request::new(bad.clone())).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            service.get_block_nullifiers(Request::new(bad.clone())).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            service.block(bad, false).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
     for result in
         [service.get_block(at_height(3)).await, service.get_block_nullifiers(at_height(3)).await]
     {
