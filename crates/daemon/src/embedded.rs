@@ -316,6 +316,7 @@ mod tests {
                 ping_very_insecure: false,
                 pq_compact_support: false,
                 limits: GrpcLimits::default(),
+                caches: crate::CacheConfig::default(),
                 readiness: ReadinessConfig::default(),
             },
             mode: Mode::Embedded { zakura_config: None },

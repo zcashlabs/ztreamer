@@ -38,6 +38,7 @@ pub(crate) fn remote_config(dir: &Path, url: &str, replicate_from: &str) -> Daem
             ping_very_insecure: false,
             pq_compact_support: false,
             limits: GrpcLimits::default(),
+            caches: crate::CacheConfig::default(),
             readiness: ReadinessConfig { max_tip_age: None },
         },
         mode: Mode::Remote(Box::new(remote)),

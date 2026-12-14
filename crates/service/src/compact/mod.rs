@@ -4,26 +4,28 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 use tokio::sync::watch;
 use tonic::Status;
+use tracing::Span;
 use zakura_chain::{
     block,
     parameters::{ConsensusBranchId, NetworkUpgrade},
-    serialization::ZcashSerialize,
     transaction,
 };
 
 use ztreamer_backend::StateBackend;
 
-use ztreamer_chain::codec::StoredBlock;
+use ztreamer_chain::codec::{RecordHeader, StoredBlock};
 use ztreamer_index::index::Index;
 use ztreamer_protocol::{RpcStream, proto};
 use ztreamer_sync::head::ServingSnapshot;
 
 mod address;
 mod blocks;
+mod cache;
 mod mempool;
 mod tree;
 pub(crate) mod work_limit;
 
+pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_MEMPOOL,
     DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS, DEFAULT_MAX_CONCURRENT_RANGES,
@@ -33,6 +35,7 @@ pub use work_limit::{
 };
 
 use self::{
+    cache::{BlockCheck, TransactionCache, TreeStateCache},
     mempool::MempoolCache,
     tree::SubtreeRootCache,
     work_limit::{WorkClass, WorkLimit, WorkLimiters, WorkPermit},
@@ -58,6 +61,8 @@ pub struct CompactService {
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
     work_limits: WorkLimiters,
+    tx_cache: Arc<TransactionCache>,
+    tree_state_cache: Arc<TreeStateCache>,
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     ping_enabled: bool,
@@ -86,6 +91,7 @@ impl CompactService {
         let chain_name = chain_name.into();
         let backend: Arc<dyn StateBackend> = Arc::new(backend);
         let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend)));
+        let caches = CacheConfig::default();
         Self {
             index,
             snapshots,
@@ -93,11 +99,21 @@ impl CompactService {
             backend,
             node_version: Arc::default(),
             work_limits: WorkLimiters::default(),
+            tx_cache: Arc::new(TransactionCache::new(caches.tx_cache_bytes)),
+            tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
             subtree_roots: Arc::default(),
             mempool,
             ping_enabled: false,
             pq_compact_support: false,
         }
+    }
+
+    /// Configures the sizes of the in-memory RPC caches across all clones made after this call.
+    /// The default is [`CacheConfig::default`].
+    pub fn with_cache_config(mut self, config: CacheConfig) -> Self {
+        self.tx_cache = Arc::new(TransactionCache::new(config.tx_cache_bytes));
+        self.tree_state_cache = Arc::new(TreeStateCache::new(config.tree_state_entries));
+        self
     }
 
     /// Answers `Ping` when `enabled` is set. Testing only.
@@ -156,16 +172,6 @@ impl CompactService {
 
     pub(crate) fn snapshot(&self) -> ServingSnapshot {
         self.snapshots.borrow().clone()
-    }
-
-    async fn record_as<T: StoredBlock + Send + 'static>(
-        &self,
-        request: proto::BlockId,
-    ) -> Result<T, Status> {
-        let snapshot = self.snapshot();
-        ensure_ready(&snapshot)?;
-        let key = BlockKey::try_from(request)?;
-        self.indexed_record_as(&snapshot, key, &WorkPermit::unlimited()).await
     }
 
     /// The block that `key` names, from the volatile head or the index at the generation of
@@ -294,19 +300,30 @@ impl CompactService {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<proto::RawTransaction>, Status> {
-        self.backend
-            .transaction(hash)
-            .await?
-            .map(|mined| {
-                Ok(proto::RawTransaction {
-                    data: mined
-                        .transaction
-                        .zcash_serialize_to_vec()
-                        .map_err(|error| Status::internal(error.to_string()))?,
-                    height: u64::from(mined.height.0),
-                })
+        self.tx_cache
+            .get_or_fetch(
+                hash,
+                || self.snapshot(),
+                || async { self.backend.raw_transaction(hash).await.map_err(Status::from) },
+                |height, block_hash| self.check_canonical_block(height, block_hash),
+            )
+            .await
+    }
+
+    async fn check_canonical_block(&self, height: u32, block_hash: block::Hash) -> BlockCheck {
+        let index = Arc::clone(&self.index);
+        let span = Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                match index.latest().and_then(|reader| reader.block::<RecordHeader>(height)) {
+                    Ok(header) if header.hash == block_hash => BlockCheck::Canonical,
+                    Ok(_) => BlockCheck::Mismatch,
+                    Err(_) => BlockCheck::Unknown,
+                }
             })
-            .transpose()
+        })
+        .await
+        .unwrap_or(BlockCheck::Unknown)
     }
 }
 

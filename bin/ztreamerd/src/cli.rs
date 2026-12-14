@@ -13,8 +13,8 @@ use ed25519_zebra::VerificationKey;
 use eyre::{Result, eyre};
 use hex::FromHex as _;
 use ztreamer_daemon::{
-    DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, RemoteConfig, ReplicaSource,
-    ServerConfig, SyncConfig, TelemetryConfig, TlsFiles, WorkLimits, run_daemon,
+    CacheConfig, DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, RemoteConfig,
+    ReplicaSource, ServerConfig, SyncConfig, TelemetryConfig, TlsFiles, WorkLimits, run_daemon,
 };
 use ztreamer_remote::NodeUrl;
 use ztreamer_sync::pipeline::PipelineConfig;
@@ -115,6 +115,15 @@ struct DaemonArgs {
     /// limit. lightwalletd defaults it to 200.
     #[arg(long, default_value_t = WorkLimits::DEFAULT_RANGES.get())]
     max_concurrent_blockrange: usize,
+
+    /// Byte budget for the in-memory finalized mined transaction cache (GetTransaction and
+    /// GetTaddressTransactions). 0 disables it.
+    #[arg(long, default_value_t = CacheConfig::default().tx_cache_bytes)]
+    tx_cache_bytes: usize,
+
+    /// Maximum entries in the in-memory GetTreeState / GetLatestTreeState cache. 0 disables it.
+    #[arg(long, default_value_t = CacheConfig::default().tree_state_entries)]
+    tree_state_cache_entries: usize,
 
     /// Prometheus metrics listener.
     #[arg(long, default_value = "127.0.0.1:9999")]
@@ -225,6 +234,9 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
                 work: WorkLimits::default()
                     .with_ranges(NonZeroUsize::new(args.max_concurrent_blockrange)),
             },
+            caches: CacheConfig::default()
+                .with_tx_cache_bytes(args.tx_cache_bytes)
+                .with_tree_state_entries(args.tree_state_cache_entries),
             readiness: ReadinessConfig {
                 max_tip_age: (args.max_tip_age > 0).then(|| Duration::from_secs(args.max_tip_age)),
             },
@@ -469,5 +481,22 @@ mod tests {
             DaemonConfig::try_from(Cli::parse_from(["ztreamerd", "--pq-compact-support"]).daemon)
                 .unwrap();
         assert!(enabled.servers.pq_compact_support);
+    }
+
+    #[test]
+    fn cache_flags_default_override_and_zero_disable() {
+        let caches = |flags: &[&str]| {
+            let args = Cli::parse_from(["ztreamerd"].iter().chain(flags)).daemon;
+            DaemonConfig::try_from(args).unwrap().servers.caches
+        };
+        assert_eq!(caches(&[]), CacheConfig::default());
+        assert_eq!(
+            caches(&["--tx-cache-bytes", "0", "--tree-state-cache-entries", "0"]),
+            CacheConfig::disabled()
+        );
+        assert_eq!(
+            caches(&["--tx-cache-bytes", "1024", "--tree-state-cache-entries", "64"]),
+            CacheConfig::default().with_tx_cache_bytes(1024).with_tree_state_entries(64)
+        );
     }
 }
