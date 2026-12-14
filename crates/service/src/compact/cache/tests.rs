@@ -34,6 +34,8 @@ type GateSlot = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
 #[derive(Clone, Debug, Default)]
 struct CountingTreeBackend {
     txs: Arc<Mutex<HashMap<transaction::Hash, RawMinedTransaction>>>,
+    address_txs: Arc<Mutex<Vec<transaction::Hash>>>,
+    tip_height: Option<block::Height>,
     tree_state: TreeState,
     sapling_subtrees: Arc<Mutex<Subtrees<SaplingNode>>>,
     tx_calls: Arc<AtomicUsize>,
@@ -56,7 +58,7 @@ impl CountingTreeBackend {
     async fn wait_gate(&self) {
         let gate = self.gate.lock().unwrap().take();
         if let Some((entered, release)) = gate {
-            entered.notify_waiters();
+            entered.notify_one();
             release.notified().await;
         }
     }
@@ -68,7 +70,7 @@ impl StateBackend for CountingTreeBackend {
         Network::Mainnet
     }
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
-        Ok(None)
+        Ok(self.tip_height)
     }
     async fn block(&self, _hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
         Ok(None)
@@ -127,7 +129,7 @@ impl StateBackend for CountingTreeBackend {
         _address: TransparentAddress,
         _heights: RangeInclusive<block::Height>,
     ) -> Result<Vec<transaction::Hash>, BackendError> {
-        Ok(Vec::new())
+        Ok(self.address_txs.lock().unwrap().clone())
     }
     async fn address_balance(
         &self,
@@ -361,7 +363,7 @@ async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep
                     block_hash: None,
                 }))
             },
-            |_, _, _| async { BlockCheck::Canonical },
+            |_, _| async { BlockCheck::Canonical },
         )
         .await
         .unwrap();
@@ -384,7 +386,7 @@ async fn tx_cache_caches_only_finalized_coalesces_evicts_and_invalidates_on_deep
                         block_hash: None,
                     }))
                 },
-                |_, _, _| async { BlockCheck::Canonical },
+                |_, _| async { BlockCheck::Canonical },
             )
             .await
             .unwrap();
@@ -599,7 +601,8 @@ async fn tx_cache_verifies_canonical_block_hash_before_caching() {
         },
     );
 
-    // Mismatched block_hash fails with UNAVAILABLE and is never cached.
+    // Mismatched block_hash fails with UNAVAILABLE and is never cached — even when LRU caching is
+    // disabled (`--tx-cache-bytes=0`).
     assert_eq!(
         ctx.service.transaction(tx_filter(tx_bad)).await.unwrap_err().code(),
         tonic::Code::Unavailable
@@ -608,18 +611,22 @@ async fn tx_cache_verifies_canonical_block_hash_before_caching() {
         ctx.service.transaction(tx_filter(tx_bad)).await.unwrap_err().code(),
         tonic::Code::Unavailable
     );
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+    let disabled = ctx.service.clone().with_cache_config(CacheConfig::disabled());
+    assert_eq!(
+        disabled.transaction(tx_filter(tx_bad)).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
 
     // Matching canonical block_hash is served and cached.
     assert_eq!(ctx.service.transaction(tx_filter(tx_good)).await.unwrap().height, 10);
     assert_eq!(ctx.service.transaction(tx_filter(tx_good)).await.unwrap().height, 10);
-    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
 async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
-    let flights =
-        Arc::new(SingleFlight::<u32, u32>::with_limits(1, 1, 1, Duration::from_millis(40)));
+    let flights = Arc::new(SingleFlight::<u32, u32>::with_limits(1, 1, Duration::from_millis(40)));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
 
@@ -631,7 +638,7 @@ async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
         tokio::spawn(async move {
             flights
                 .run(1, || async move {
-                    entered.notify_waiters();
+                    entered.notify_one();
                     release.notified().await;
                     100
                 })
@@ -640,10 +647,14 @@ async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
     };
     entered.notified().await;
 
-    // A waiter joining the active key 1 occupies the single coalesced waiter slot.
-    let coalesced = {
+    // Waiters joining the active key 1 coalesce without consuming leader or waiter slots.
+    let coalesced_a = {
         let flights = Arc::clone(&flights);
         tokio::spawn(async move { flights.run(1, || async { 999 }).await })
+    };
+    let coalesced_b = {
+        let flights = Arc::clone(&flights);
+        tokio::spawn(async move { flights.run(1, || async { 888 }).await })
     };
 
     // Key 2 occupies the single distinct-key waiter slot while waiting for key 1.
@@ -653,18 +664,68 @@ async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
     };
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    // A second same-key waiter exceeds max_coalesced and fails fast immediately.
-    assert_eq!(flights.run(1, || async { 888 }).await, Err(FlightSaturated));
-
     // Key 3 exceeds max_waiters and fails fast immediately with FlightSaturated.
     assert_eq!(flights.run(3, || async { 300 }).await, Err(FlightSaturated));
 
     // Key 2 times out after admit_timeout and releases its waiter slot.
     assert_eq!(queued.await.unwrap(), Err(FlightSaturated));
 
-    // Releasing key 1 delivers the coalesced value and restores leader admission.
+    // Releasing key 1 delivers the coalesced value to all waiters and restores leader admission.
     release.notify_waiters();
     assert_eq!(leader.await.unwrap(), Ok(100));
-    assert_eq!(coalesced.await.unwrap(), Ok(100));
+    assert_eq!(coalesced_a.await.unwrap(), Ok(100));
+    assert_eq!(coalesced_b.await.unwrap(), Ok(100));
     assert_eq!(flights.run(3, || async { 300 }).await, Ok(300));
+}
+
+#[tokio::test]
+async fn taddress_stream_drop_cancels_pending_transaction_lookup() {
+    let tx_id = transaction::Hash([0xa4; 32]);
+    let backend = CountingTreeBackend {
+        tip_height: Some(block::Height(150)),
+        address_txs: Arc::new(Mutex::new(vec![tx_id])),
+        ..Default::default()
+    };
+    backend.insert_tx(
+        tx_id,
+        RawMinedTransaction {
+            data: vec![0x42; 32],
+            height: block::Height(10),
+            block_hash: Some(hash(10)),
+        },
+    );
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, backend.clone()).await;
+    ctx.follower
+        .publish_head(ctx.state, (141..=150).map(|h| record(h, Vec::new())).collect())
+        .unwrap();
+
+    // Gate the stream's transaction fetch, then drop the stream before the backend replies.
+    let (entered, _never_released) = backend.set_gate();
+    let stream = ctx
+        .service
+        .taddress_transactions(proto::TransparentAddressBlockFilter {
+            address: "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_owned(),
+            range: Some(proto::BlockRange {
+                start: Some(proto::BlockId { height: 0, hash: Vec::new() }),
+                end: Some(proto::BlockId { height: 150, hash: Vec::new() }),
+                pool_types: Vec::new(),
+            }),
+        })
+        .await
+        .unwrap();
+    entered.notified().await;
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 1);
+
+    drop(stream);
+
+    // Because dropping the stream closes `sender`, the detached producer cancels `mined_transaction`
+    // and releases the single-flight leader slot so a new same-key lookup completes immediately.
+    let reply =
+        tokio::time::timeout(Duration::from_secs(2), ctx.service.transaction(tx_filter(tx_id)))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(reply.data, vec![0x42; 32]);
+    assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
 }

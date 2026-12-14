@@ -60,13 +60,14 @@ impl FetchedTransaction {
     pub(crate) async fn verify_raw(self) -> Result<Vec<u8>, BackendError> {
         const MAX_TRANSACTION_BYTES: usize = 2_000_000;
 
-        let raw = self.object.hex().as_ref().to_vec();
-        if raw.len() > MAX_TRANSACTION_BYTES {
+        let raw_slice = self.object.hex().as_ref();
+        if raw_slice.len() > MAX_TRANSACTION_BYTES {
             return Err(BackendError::Unexpected(format!(
                 "remote zakura sent oversized transaction ({} bytes)",
-                raw.len()
+                raw_slice.len()
             )));
         }
+        let raw = raw_slice.to_vec();
         let expected = self.id;
         let span = tracing::Span::current();
         tokio::task::spawn_blocking(move || {

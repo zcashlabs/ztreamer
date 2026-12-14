@@ -45,20 +45,16 @@ const MAX_IN_FLIGHT_LEADERS: usize = 256;
 /// distinct misses fail fast with [`FlightSaturated`].
 const MAX_WAITING_LEADERS: usize = 256;
 
-/// Maximum number of concurrent callers allowed to coalesce onto active in-flight keys before
-/// additional same-key waiters fail fast with [`FlightSaturated`].
-const MAX_COALESCED_WAITERS: usize = 256;
-
-/// Error returned by [`SingleFlight::run`] when distinct-key miss admission is saturated or times
-/// out waiting for a leader slot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FlightSaturated;
-
 /// Threshold above which an empty [`SingleFlight`] map shrinks its bucket capacity.
 const SINGLE_FLIGHT_SHRINK_THRESHOLD: usize = 256;
 
 /// Target capacity when shrinking an empty [`SingleFlight`] map after a burst.
 const SINGLE_FLIGHT_SHRINK_CAPACITY: usize = 64;
+
+/// Error returned by [`SingleFlight::run`] when distinct-key miss admission is saturated or times
+/// out waiting for a leader slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FlightSaturated;
 
 /// Size limits for the in-memory RPC caches of [`CompactService`](super::CompactService).
 ///
@@ -151,68 +147,27 @@ impl FinalizedHeights {
     }
 }
 
-/// Bounded server-wide concurrency and wait-queue admission limiter.
-///
-/// Permits up to `max_active` concurrent holders, queues at most `max_waiters` additional callers
-/// for up to `timeout`, and fails fast with [`FlightSaturated`] when either bound is exceeded.
-#[derive(Debug)]
-pub(crate) struct AdmissionLimit {
-    permits: Semaphore,
-    waiting: AtomicUsize,
-    max_waiters: usize,
-    timeout: Duration,
-}
-
-impl AdmissionLimit {
-    pub(crate) fn new(max_active: usize, max_waiters: usize, timeout: Duration) -> Self {
-        Self {
-            permits: Semaphore::new(max_active),
-            waiting: AtomicUsize::new(0),
-            max_waiters,
-            timeout,
-        }
-    }
-
-    pub(crate) async fn acquire(&self) -> Result<SemaphorePermit<'_>, FlightSaturated> {
-        match self.permits.try_acquire() {
-            Ok(permit) => return Ok(permit),
-            Err(TryAcquireError::Closed) => return Err(FlightSaturated),
-            Err(TryAcquireError::NoPermits) => {}
-        }
-        let _waiter =
-            WaiterGuard::try_enter(&self.waiting, self.max_waiters).ok_or(FlightSaturated)?;
-        tokio::time::timeout(self.timeout, self.permits.acquire())
-            .await
-            .map_err(|_| FlightSaturated)?
-            .map_err(|_| FlightSaturated)
-    }
-}
-
 /// Cancel-safe single-flight coalescer keyed by `K`.
 ///
 /// Concurrent callers for the same key share one in-flight future. Distinct concurrent leaders are
-/// bounded by `max_leaders`, the queue waiting for a leader slot is bounded in both depth
-/// (`max_waiters`) and wait duration (`admit_timeout`), and concurrent same-key waiters coalescing
-/// onto active leaders are bounded by `max_coalesced`, so floods of either unique or duplicate
-/// misses fail fast instead of amplifying memory or queueing unboundedly. If the leader is
-/// cancelled before finishing, its RAII guard drops the channel and removes the key so waiting
-/// callers wake up and retry.
+/// bounded by `max_leaders` and the queue waiting for a leader slot is bounded in both depth
+/// (`max_waiters`) and wait duration (`admit_timeout`), so a flood of unique misses fails fast
+/// instead of accumulating unbounded waiters. Callers joining an already-active key coalesce
+/// without consuming a leader slot (they add no backend work; aggregate parked requests are
+/// bounded by the transport). If the leader is cancelled before finishing, its RAII guard drops
+/// the channel and removes the key so waiting callers wake up and retry.
 #[derive(Debug)]
 pub(crate) struct SingleFlight<K, V> {
     in_flight: Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
-    leaders: AdmissionLimit,
-    coalesced: AtomicUsize,
-    max_coalesced: usize,
+    leaders: Semaphore,
+    waiting: AtomicUsize,
+    max_waiters: usize,
+    admit_timeout: Duration,
 }
 
 impl<K, V> Default for SingleFlight<K, V> {
     fn default() -> Self {
-        Self::with_limits(
-            MAX_IN_FLIGHT_LEADERS,
-            MAX_WAITING_LEADERS,
-            MAX_COALESCED_WAITERS,
-            WORK_ADMISSION_TIMEOUT,
-        )
+        Self::with_limits(MAX_IN_FLIGHT_LEADERS, MAX_WAITING_LEADERS, WORK_ADMISSION_TIMEOUT)
     }
 }
 
@@ -220,15 +175,29 @@ impl<K, V> SingleFlight<K, V> {
     pub(crate) fn with_limits(
         max_leaders: usize,
         max_waiters: usize,
-        max_coalesced: usize,
         admit_timeout: Duration,
     ) -> Self {
         Self {
             in_flight: Mutex::new(HashMap::new()),
-            leaders: AdmissionLimit::new(max_leaders, max_waiters, admit_timeout),
-            coalesced: AtomicUsize::new(0),
-            max_coalesced,
+            leaders: Semaphore::new(max_leaders),
+            waiting: AtomicUsize::new(0),
+            max_waiters,
+            admit_timeout,
         }
+    }
+
+    async fn acquire_leader(&self) -> Result<SemaphorePermit<'_>, FlightSaturated> {
+        match self.leaders.try_acquire() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => return Err(FlightSaturated),
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let _waiter =
+            WaiterGuard::try_enter(&self.waiting, self.max_waiters).ok_or(FlightSaturated)?;
+        tokio::time::timeout(self.admit_timeout, self.leaders.acquire())
+            .await
+            .map_err(|_| FlightSaturated)?
+            .map_err(|_| FlightSaturated)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<K, watch::Receiver<Option<V>>>> {
@@ -265,14 +234,12 @@ where
         loop {
             let existing = self.lock().get(&key).cloned();
             if let Some(mut rx) = existing {
-                let _coalesced = WaiterGuard::try_enter(&self.coalesced, self.max_coalesced)
-                    .ok_or(FlightSaturated)?;
                 if let Some(value) = wait_for_leader(&mut rx).await {
                     return Ok(value);
                 }
                 continue;
             }
-            let permit = self.leaders.acquire().await?;
+            let permit = self.acquire_leader().await?;
             let role = {
                 let mut map = self.lock();
                 if let Some(rx) = map.get(&key) {
@@ -295,8 +262,6 @@ where
                 }
                 FlightRole::Waiter(mut rx) => {
                     drop(permit);
-                    let _coalesced = WaiterGuard::try_enter(&self.coalesced, self.max_coalesced)
-                        .ok_or(FlightSaturated)?;
                     if let Some(value) = wait_for_leader(&mut rx).await {
                         return Ok(value);
                     }

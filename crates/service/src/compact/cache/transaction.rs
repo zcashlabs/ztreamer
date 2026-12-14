@@ -17,51 +17,33 @@ use ztreamer_index::index::BlockId;
 use ztreamer_protocol::proto;
 use ztreamer_sync::head::ServingSnapshot;
 
-use super::{
-    AdmissionLimit, MAX_IN_FLIGHT_LEADERS, MAX_WAITING_LEADERS, SingleFlight, finalized_height,
-};
-use crate::{compact::work_limit::WORK_ADMISSION_TIMEOUT, metrics::CacheMetrics};
+use super::{SingleFlight, finalized_height};
+use crate::metrics::CacheMetrics;
 
 /// Realistic per-entry overhead estimate (32-byte key + hash bucket + LRU node pointers + Arc
 /// header + [`CachedTransaction`] fields) for byte accounting.
 const ENTRY_OVERHEAD_BYTES: usize = 256;
 
-/// Outcome of verifying a backend-supplied block hash against the canonical LMDB index.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BlockCheck {
-    /// The indexed block header at the reported height has the exact same hash.
-    Canonical,
-    /// The indexed block header at the reported height has a different hash.
-    Mismatch,
-    /// The index could not be read at that snapshot generation; do not cache.
-    Unknown,
-}
-
-type TxFlightValue = Result<Option<(Arc<[u8]>, u32)>, Status>;
-
 /// Byte-budgeted LRU cache of finalized consensus-serialized mined transactions with
-/// server-wide request admission and snapshot-scoped single-flight miss coalescing.
+/// snapshot-scoped single-flight miss coalescing.
+///
+/// Cache hits return directly from RAM without acquiring miss admission (matching the tree-state
+/// cache policy); distinct concurrent misses are bounded by [`SingleFlight`].
 #[derive(Debug)]
 pub(crate) struct TransactionCache {
     max_bytes: usize,
     entries: Mutex<TxLru>,
-    admission: AdmissionLimit,
     flights: SingleFlight<TxFlightKey, TxFlightValue>,
     metrics: CacheMetrics,
 }
 
 impl TransactionCache {
     /// Creates an empty transaction cache bounded to `max_bytes`. Passing `0` disables LRU
-    /// storage while preserving bounded admission and single-flight coalescing.
+    /// storage while preserving bounded single-flight miss coalescing.
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             entries: Mutex::new(TxLru { map: LruCache::unbounded(), bytes: 0 }),
-            admission: AdmissionLimit::new(
-                MAX_IN_FLIGHT_LEADERS,
-                MAX_WAITING_LEADERS,
-                WORK_ADMISSION_TIMEOUT,
-            ),
             flights: SingleFlight::default(),
             metrics: CacheMetrics::new("tx"),
         }
@@ -80,15 +62,14 @@ impl TransactionCache {
         })
     }
 
-    /// Looks up `hash` in the cache, or runs `fetch` under server-wide bounded admission and
-    /// snapshot-scoped single-flight coalescing on a miss, caching answers whose height was
-    /// already finalized before `fetch` began, whose `deep_reorg_epoch` remained unchanged across
-    /// the fetch, and whose `block_hash` (when supplied by the backend) matches the canonical
-    /// index block at that height.
+    /// Looks up `hash` in the cache, or runs `fetch` under snapshot-scoped single-flight
+    /// coalescing on a miss, caching answers whose height was already finalized before `fetch`
+    /// began, whose `deep_reorg_epoch` remained unchanged across the fetch, and whose `block_hash`
+    /// (when supplied by the backend) matches the canonical index block at that height.
     ///
-    /// Fails with `UNAVAILABLE` during deep reorg recovery (`!snapshot.ready`), if recovery
-    /// occurs mid-fetch, if the backend's block hash conflicts with the canonical index, or when
-    /// server-wide transaction admission is saturated.
+    /// Cache hits bypass miss admission. Fails with `UNAVAILABLE` during deep reorg recovery
+    /// (`!snapshot.ready`), if recovery occurs mid-fetch, if the backend's block hash conflicts
+    /// with the canonical index, or when distinct-key single-flight miss admission is saturated.
     pub(crate) async fn get_or_fetch<S, F, Fut, V, VFut>(
         &self,
         hash: transaction::Hash,
@@ -100,13 +81,11 @@ impl TransactionCache {
         S: Fn() -> ServingSnapshot,
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
-        V: Fn(u32, block::Hash, ServingSnapshot) -> VFut,
+        V: Fn(u32, block::Hash) -> VFut,
         VFut: Future<Output = BlockCheck>,
     {
-        let _permit = self.admission.acquire().await.map_err(|_| {
-            Status::unavailable("too many concurrent transaction requests; retry shortly")
-        })?;
-        for attempt in 0..2 {
+        let mut retried = false;
+        loop {
             let snapshot = current_snapshot();
             if !snapshot.ready {
                 return Err(Status::unavailable("deep reorg recovery is active"));
@@ -118,67 +97,20 @@ impl TransactionCache {
                     height: u64::from(height),
                 }));
             }
-            if self.max_bytes > 0 {
+            if !retried && self.max_bytes > 0 {
                 self.metrics.miss();
             }
             let flight_key = TxFlightKey::new(hash, &snapshot);
             let outcome = self
                 .flights
-                .run(flight_key, || async {
-                    if let Some(hit) = self.get_arc(&hash, &snapshot) {
-                        return Ok(Some(hit));
-                    }
-                    let fetched = fetch().await?;
-                    let post_snapshot = current_snapshot();
-                    if !post_snapshot.ready
-                        || post_snapshot.deep_reorg_epoch != snapshot.deep_reorg_epoch
-                    {
-                        return Err(Status::unavailable(
-                            "chain reorganized while fetching transaction; retry",
-                        ));
-                    }
-                    let Some(raw) = fetched else {
-                        return Ok(None);
-                    };
-                    let data: Arc<[u8]> = raw.data.into();
-                    let height = raw.height.0;
-                    let pre_finalized = self.max_bytes > 0
-                        && finalized_height(&snapshot).is_some_and(|finalized| height <= finalized);
-                    if pre_finalized {
-                        let cacheable = match raw.block_hash {
-                            Some(block_hash) => {
-                                match verify_block(height, block_hash, snapshot.clone()).await {
-                                    BlockCheck::Canonical => true,
-                                    BlockCheck::Mismatch => {
-                                        return Err(Status::unavailable(
-                                            "transaction block hash does not match indexed canonical chain",
-                                        ));
-                                    }
-                                    BlockCheck::Unknown => false,
-                                }
-                            }
-                            None => true,
-                        };
-                        let final_snapshot = current_snapshot();
-                        if !final_snapshot.ready
-                            || final_snapshot.deep_reorg_epoch != snapshot.deep_reorg_epoch
-                        {
-                            return Err(Status::unavailable(
-                                "chain reorganized while fetching transaction; retry",
-                            ));
-                        }
-                        if cacheable {
-                            self.insert_entry(
-                                hash,
-                                CachedTransaction {
-                                    data: Arc::clone(&data),
-                                    height,
-                                    deep_reorg_epoch: snapshot.deep_reorg_epoch,
-                                },
-                            );
-                        }
-                    }
-                    Ok(Some((data, height)))
+                .run(flight_key, || {
+                    self.fetch_and_maybe_cache(
+                        hash,
+                        &snapshot,
+                        &current_snapshot,
+                        &fetch,
+                        &verify_block,
+                    )
                 })
                 .await
                 .map_err(|_| {
@@ -197,14 +129,77 @@ impl TransactionCache {
                     let after = current_snapshot();
                     let chain_moved = after.visible_tip != snapshot.visible_tip
                         || after.deep_reorg_epoch != snapshot.deep_reorg_epoch;
-                    if attempt == 0 && chain_moved {
+                    if !retried && chain_moved {
+                        retried = true;
                         continue;
                     }
                     return Ok(None);
                 }
             }
         }
-        Ok(None)
+    }
+
+    async fn fetch_and_maybe_cache<S, F, Fut, V, VFut>(
+        &self,
+        hash: transaction::Hash,
+        snapshot: &ServingSnapshot,
+        current_snapshot: &S,
+        fetch: &F,
+        verify_block: &V,
+    ) -> TxFlightValue
+    where
+        S: Fn() -> ServingSnapshot,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
+        V: Fn(u32, block::Hash) -> VFut,
+        VFut: Future<Output = BlockCheck>,
+    {
+        if let Some(hit) = self.get_arc(&hash, snapshot) {
+            return Ok(Some(hit));
+        }
+        let fetched = fetch().await?;
+        let post_snapshot = current_snapshot();
+        if !post_snapshot.ready || post_snapshot.deep_reorg_epoch != snapshot.deep_reorg_epoch {
+            return Err(Status::unavailable("chain reorganized while fetching transaction; retry"));
+        }
+        let Some(raw) = fetched else {
+            return Ok(None);
+        };
+        let data: Arc<[u8]> = raw.data.into();
+        let height = raw.height.0;
+        let pre_finalized = finalized_height(snapshot).is_some_and(|finalized| height <= finalized);
+        if pre_finalized {
+            let cacheable = match raw.block_hash {
+                Some(block_hash) => match verify_block(height, block_hash).await {
+                    BlockCheck::Canonical => true,
+                    BlockCheck::Mismatch => {
+                        return Err(Status::unavailable(
+                            "transaction block hash does not match indexed canonical chain",
+                        ));
+                    }
+                    BlockCheck::Unknown => false,
+                },
+                None => true,
+            };
+            let final_snapshot = current_snapshot();
+            if !final_snapshot.ready || final_snapshot.deep_reorg_epoch != snapshot.deep_reorg_epoch
+            {
+                return Err(Status::unavailable(
+                    "chain reorganized while fetching transaction; retry",
+                ));
+            }
+            if cacheable {
+                self.insert_entry(
+                    hash,
+                    CachedTransaction {
+                        data: Arc::clone(&data),
+                        height,
+                        deep_reorg_epoch: snapshot.deep_reorg_epoch,
+                    },
+                );
+            }
+        }
+        Ok(Some((data, height)))
     }
 
     fn get_arc(
@@ -297,6 +292,19 @@ impl TransactionCache {
         self.lock().bytes
     }
 }
+
+/// Outcome of verifying a backend-supplied block hash against the canonical LMDB index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BlockCheck {
+    /// The indexed block header at the reported height has the exact same hash.
+    Canonical,
+    /// The indexed block header at the reported height has a different hash.
+    Mismatch,
+    /// The index could not be read; do not cache.
+    Unknown,
+}
+
+type TxFlightValue = Result<Option<(Arc<[u8]>, u32)>, Status>;
 
 #[derive(Debug)]
 struct TxLru {

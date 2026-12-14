@@ -289,28 +289,17 @@ impl CompactService {
                 hash,
                 || self.snapshot(),
                 || async { self.backend.raw_transaction(hash).await.map_err(Status::from) },
-                |height, block_hash, snapshot| {
-                    self.check_canonical_block(height, block_hash, snapshot)
-                },
+                |height, block_hash| self.check_canonical_block(height, block_hash),
             )
             .await
     }
 
-    async fn check_canonical_block(
-        &self,
-        height: u32,
-        block_hash: block::Hash,
-        snapshot: ServingSnapshot,
-    ) -> BlockCheck {
+    async fn check_canonical_block(&self, height: u32, block_hash: block::Hash) -> BlockCheck {
         let index = Arc::clone(&self.index);
-        let generation = snapshot.generation;
         let span = Span::current();
         tokio::task::spawn_blocking(move || {
             span.in_scope(|| {
-                match index
-                    .snapshot(generation)
-                    .and_then(|reader| reader.block::<RecordHeader>(height))
-                {
+                match index.latest().and_then(|reader| reader.block::<RecordHeader>(height)) {
                     Ok(header) if header.hash == block_hash => BlockCheck::Canonical,
                     Ok(_) => BlockCheck::Mismatch,
                     Err(_) => BlockCheck::Unknown,
