@@ -5,7 +5,7 @@ use crate::{
     epk_shift::shifted_ephemeral_key,
     types::{CompactSaplingOutput, CompactShieldedAction},
 };
-use zakura_chain::{amount, orchard, parameters::NetworkUpgrade};
+use zakura_chain::{amount, orchard, parameters::NetworkUpgrade, sapling};
 
 use super::{
     COMPACT_CIPHERTEXT_BYTES, GROTH16_JOINSPLIT_BYTES, MAX_TRANSACTION_BYTES, MAX_VECTOR_ITEMS,
@@ -289,7 +289,9 @@ impl<'a> Reader<'a> {
             self.skip(32)?;
             let nullifier = self.array()?;
             self.skip(32)?;
+            let cmx_offset = self.offset();
             let commitment = self.array()?;
+            validate_orchard_cmx(&commitment, cmx_offset)?;
             let ephemeral_key = self.array()?;
             let ciphertext = self.array()?;
             self.skip(580 - COMPACT_CIPHERTEXT_BYTES + 80)?;
@@ -328,7 +330,9 @@ impl<'a> Reader<'a> {
         includes_proof: bool,
     ) -> Result<CompactSaplingOutput, TransactionParseError> {
         self.skip(32)?;
+        let cmu_offset = self.offset();
         let cmu = self.array()?;
+        validate_sapling_cmu(&cmu, cmu_offset)?;
         let ephemeral_key = self.array()?;
         let ciphertext = self.array()?;
         self.skip(580 - COMPACT_CIPHERTEXT_BYTES + 80)?;
@@ -337,6 +341,30 @@ impl<'a> Reader<'a> {
         }
         Ok(CompactSaplingOutput { cmu, ephemeral_key, ciphertext })
     }
+}
+
+/// Validates that a Sapling note commitment (`cmu`) is a canonical field encoding accepted by
+/// the note commitment tree.
+fn validate_sapling_cmu(bytes: &[u8; 32], offset: usize) -> Result<(), TransactionParseError> {
+    if bool::from(sapling::tree::NoteCommitmentUpdate::from_bytes(bytes).is_none()) {
+        return Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "non-canonical sapling note commitment",
+        });
+    }
+    Ok(())
+}
+
+/// Validates that an Orchard or Ironwood note commitment (`cmx`) is a canonical Pallas base-field
+/// encoding accepted by the note commitment tree.
+fn validate_orchard_cmx(bytes: &[u8; 32], offset: usize) -> Result<(), TransactionParseError> {
+    if orchard::tree::Node::try_from(*bytes).is_err() {
+        return Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "non-canonical orchard note commitment",
+        });
+    }
+    Ok(())
 }
 
 /// Returns the canonical Halo2 proof length in bytes for `action_count` Orchard/Ironwood actions.

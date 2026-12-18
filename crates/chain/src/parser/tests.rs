@@ -1245,3 +1245,77 @@ fn raw_block_structural_validation_matches_zakura_rejections() {
     assert!(RawIndexBlock::from_bytes(bad_v7_block.clone()).is_err());
     assert!(parse_raw_block_at_height(&bad_v7_block, height).is_err());
 }
+
+#[test]
+fn non_canonical_shielded_commitments_are_rejected_at_ingest() {
+    // Find a real vector block with a non-coinbase Sapling output and flip its `cmu` to
+    // `[0xff; 32]` (non-canonical BLS12-381 scalar encoding) while leaving header & coinbase
+    // untouched.
+    let (sapling_encoded, sapling_height, sapling_cmu) = BLOCKS
+        .iter()
+        .find_map(|bytes| {
+            let decoded = Block::zcash_deserialize(*bytes).ok()?;
+            let height = decoded.coinbase_height()?.0;
+            let parsed = parse_raw_block_at_height(bytes, height).ok()?;
+            let cmu = parsed
+                .block
+                .transactions
+                .iter()
+                .filter(|tx| tx.index > 0)
+                .find_map(|tx| tx.sapling_outputs.first().map(|out| out.cmu))?;
+            Some((bytes.to_vec(), height, cmu))
+        })
+        .expect("zakura vectors include a block with a non-coinbase Sapling output");
+    let cmu_pos = sapling_encoded
+        .windows(32)
+        .position(|w| w == sapling_cmu)
+        .expect("cmu appears in raw block bytes");
+    let mut poisoned_sapling = sapling_encoded;
+    poisoned_sapling[cmu_pos..cmu_pos + 32].fill(0xff);
+    assert!(Block::zcash_deserialize(poisoned_sapling.as_slice()).is_err());
+    assert!(matches!(
+        parse_raw_block_at_height(&poisoned_sapling, sapling_height),
+        Err(RawBlockParseError::Parse(CompactParseError::Transaction {
+            source: TransactionParseError::InvalidStructure {
+                reason: "non-canonical sapling note commitment",
+                ..
+            },
+            ..
+        }))
+    ));
+
+    // Find a real vector block with a non-coinbase Orchard action and flip its `cmx` to
+    // `[0xff; 32]` (non-canonical Pallas Fp encoding) while leaving header & coinbase untouched.
+    let (orchard_encoded, orchard_height, orchard_cmx) = BLOCKS
+        .iter()
+        .find_map(|bytes| {
+            let decoded = Block::zcash_deserialize(*bytes).ok()?;
+            let height = decoded.coinbase_height()?.0;
+            let parsed = parse_raw_block_at_height(bytes, height).ok()?;
+            let cmx = parsed
+                .block
+                .transactions
+                .iter()
+                .filter(|tx| tx.index > 0)
+                .find_map(|tx| tx.orchard_actions.first().map(|act| act.commitment))?;
+            Some((bytes.to_vec(), height, cmx))
+        })
+        .expect("zakura vectors include a block with a non-coinbase Orchard action");
+    let cmx_pos = orchard_encoded
+        .windows(32)
+        .position(|w| w == orchard_cmx)
+        .expect("cmx appears in raw block bytes");
+    let mut poisoned_orchard = orchard_encoded;
+    poisoned_orchard[cmx_pos..cmx_pos + 32].fill(0xff);
+    assert!(Block::zcash_deserialize(poisoned_orchard.as_slice()).is_err());
+    assert!(matches!(
+        parse_raw_block_at_height(&poisoned_orchard, orchard_height),
+        Err(RawBlockParseError::Parse(CompactParseError::Transaction {
+            source: TransactionParseError::InvalidStructure {
+                reason: "non-canonical orchard note commitment",
+                ..
+            },
+            ..
+        }))
+    ));
+}

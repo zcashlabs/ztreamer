@@ -341,9 +341,10 @@ pub fn parse_raw_block_with_header(
 /// without full `Block::zcash_deserialize`.
 ///
 /// Validates block size (`block::MAX_BLOCK_BYTES`), header version, Equihash solution length,
-/// coinbase height, and transaction framing/structure for trusted node sources rather than full
-/// consensus verification (Groth16/Halo2 proof verification and script execution). See
-/// [`parse_raw_block_with_header`] for details.
+/// coinbase height, canonical Sapling/Orchard/Ironwood note commitment encodings, and transaction
+/// framing/structure for trusted node sources rather than full consensus verification
+/// (Groth16/Halo2 proof verification and script execution). See [`parse_raw_block_with_header`]
+/// for details.
 pub fn parse_raw_block_at_height(
     bytes: &[u8],
     expected_height: u32,
