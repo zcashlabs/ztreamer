@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-replicator"
-version = "0.4.5"
+version = "0.4.6"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -26,12 +26,12 @@ tonic = "0.14.6"
 tracing = "0.1"
 zeroize = "1"
 zakura-chain.workspace = true
-ztreamer-backend = { path = "../backend", version = "0.4.5" }
-ztreamer-chain = { path = "../chain", version = "0.4.5" }
-ztreamer-index = { path = "../index", version = "0.4.5" }
-ztreamer-protocol = { path = "../protocol", version = "0.4.5" }
-ztreamer-snapshot = { path = "../snapshot", version = "0.4.5" }
-ztreamer-sync = { path = "../sync", version = "0.4.5" }
+ztreamer-backend = { path = "../backend", version = "0.4.6" }
+ztreamer-chain = { path = "../chain", version = "0.4.6" }
+ztreamer-index = { path = "../index", version = "0.4.6" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.6" }
+ztreamer-snapshot = { path = "../snapshot", version = "0.4.6" }
+ztreamer-sync = { path = "../sync", version = "0.4.6" }
 
 [dev-dependencies]
 hex = "0.4"

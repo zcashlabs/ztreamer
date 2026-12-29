@@ -5005,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-backend"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "blake2b_simd",
  "thiserror",
@@ -5018,7 +5018,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-blocking"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "thiserror",
  "tokio",
@@ -5028,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-chain"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "blake2b_simd",
  "criterion",
@@ -5046,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-daemon"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "ed25519-zebra",
@@ -5094,7 +5094,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-embedded"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-import"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5165,7 +5165,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-index"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "criterion",
  "heed",
@@ -5187,7 +5187,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-jsonrpc"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-p2p"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "prost",
  "tokio",
@@ -5226,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-protocol"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "http-body",
  "prost",
@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-remote"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5277,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-replicator"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "ed25519-zebra",
@@ -5304,7 +5304,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-service"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "clap",
  "const-hex",
@@ -5337,7 +5337,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-snapshot"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "blake3",
  "chrono",
@@ -5355,7 +5355,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamer-sync"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "heed",
  "metrics",
@@ -5373,7 +5373,7 @@ dependencies = [
 
 [[package]]
 name = "ztreamerd"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "clap",

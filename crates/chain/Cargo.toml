@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-chain"
-version = "0.4.5"
+version = "0.4.6"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -26,7 +26,7 @@ tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true }
 zakura-chain.workspace = true
 zakura-test = { workspace = true, optional = true }
-ztreamer-protocol = { path = "../protocol", version = "0.4.5" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.6" }
 
 [dev-dependencies]
 criterion = "0.8"
