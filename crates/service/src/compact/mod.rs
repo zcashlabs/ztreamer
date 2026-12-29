@@ -299,7 +299,7 @@ impl CompactService {
         mempool
             .get(&hash)
             .map(|data| proto::RawTransaction { data: data.to_vec(), height: 0 })
-            .ok_or_else(|| Status::not_found("transaction not found"))
+            .ok_or_else(|| Status::not_found("Transaction not found"))
     }
 
     async fn mined_transaction(
