@@ -12,7 +12,7 @@ use zakura_chain::block;
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
-use super::{CompactService, RpcStream};
+use super::{CompactService, RpcStream, work_limit::WorkClass};
 
 const MAX_UTXO_ADDRESSES: usize = 1_000;
 
@@ -37,10 +37,12 @@ impl CompactService {
         };
         let raw_start = endpoint(range.start)?;
         let raw_end = endpoint(range.end)?;
+        let permit = self.work_limit(WorkClass::Address).admit().await?;
         if address.is_pq() {
             let start =
                 raw_start.ok_or_else(|| Status::invalid_argument("range.start is required"))?;
-            return history::pq_history(self.backend.clone(), address, start, raw_end).await;
+            return history::pq_history(self.backend.clone(), address, start, raw_end, permit)
+                .await;
         }
         let tip = self.zakura_tip().await?;
         let mut start = raw_start.map_or(0, |height| height.min(tip));
@@ -59,6 +61,7 @@ impl CompactService {
         let service = self.clone();
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
+            let _permit = permit;
             for hash in transactions {
                 let outcome = tokio::select! {
                     biased;
@@ -102,6 +105,7 @@ impl CompactService {
         addresses: HashSet<TransparentAddress>,
     ) -> Result<proto::Balance, Status> {
         self.check_address_support(&addresses)?;
+        let _permit = self.work_limit(WorkClass::Address).admit().await?;
         let balance = self.backend.address_balance(addresses).await?;
         Ok(proto::Balance {
             value_zat: i64::try_from(u64::from(balance))
@@ -121,6 +125,7 @@ impl CompactService {
         }
         let addresses = self.parse_addresses(request.addresses)?;
         self.check_address_support(&addresses)?;
+        let _permit = self.work_limit(WorkClass::Address).admit().await?;
         let utxos = self.backend.address_utxos(addresses).await?;
         let limit = usize::try_from(request.max_entries).unwrap_or(usize::MAX);
         utxos

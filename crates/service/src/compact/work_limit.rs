@@ -348,9 +348,9 @@ impl WorkClass {
 /// clones of a service. `None` sets no limit for a class. Start from [`Self::default`] and
 /// override individual classes with the `with_*` builders.
 ///
-/// Currently [`Self::ranges`], [`Self::mempool`], and [`Self::unary_block`] are enforced by
-/// `CompactService`; the remaining classes are defined here for follow-up changes that wire them
-/// into their handlers and CLI flags.
+/// Currently [`Self::ranges`], [`Self::mempool`], [`Self::address`], and [`Self::unary_block`] are
+/// enforced by `CompactService`; the remaining classes are defined here for follow-up changes that
+/// wire them into their handlers and CLI flags.
 ///
 /// ```
 /// use std::num::NonZeroUsize;

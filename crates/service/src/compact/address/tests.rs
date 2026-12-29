@@ -959,3 +959,60 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
     drop(client);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn pq_history_holds_address_work_permit_until_stream_completes() {
+    let pq = sample_pq_address(&Network::Mainnet);
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    let tx = Arc::clone(&block.transactions[0]);
+    let history = Arc::new(Mutex::new(HistoryState {
+        tip: 100,
+        indexed: 100,
+        fork: 1,
+        transactions: vec![(50, tx)],
+        lookups: Vec::new(),
+    }));
+    let (service, _dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: None,
+        utxos: Vec::new(),
+        history,
+    });
+    let service = service.with_work_limits(
+        crate::WorkLimits::default().with_address(std::num::NonZeroUsize::new(1)),
+    );
+    let filter = proto::TransparentAddressBlockFilter {
+        address: pq.to_string(),
+        range: Some(proto::BlockRange {
+            start: Some(proto::BlockId { height: 1, hash: Vec::new() }),
+            end: Some(proto::BlockId { height: 100, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    };
+
+    // Holding one PQ history stream occupies the single address work slot.
+    let mut stream = service.taddress_transactions(filter).await.unwrap();
+
+    // A second concurrent address RPC waits while the first stream holds the slot.
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(50),
+        service.taddress_balance(vec![pq.to_string()]),
+    )
+    .await;
+    assert!(blocked.is_err(), "second address RPC should wait while PQ history stream is open");
+
+    // Draining the stream through EOF releases the slot so subsequent address calls succeed.
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.height, 50);
+    assert!(stream.next().await.is_none());
+    drop(stream);
+
+    let balance = tokio::time::timeout(
+        Duration::from_secs(1),
+        service.taddress_balance(vec![pq.to_string()]),
+    )
+    .await
+    .expect("address work slot should be free after stream drops")
+    .unwrap();
+    assert_eq!(balance.value_zat, 0);
+}

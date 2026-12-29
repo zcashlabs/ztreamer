@@ -11,6 +11,8 @@ use zakura_chain::{
 use ztreamer_backend::{BackendError, StateBackend, TransparentAddress};
 use ztreamer_protocol::{RpcStream, proto};
 
+use super::super::work_limit::WorkPermit;
+
 /// A read that straddles a change above the pinned end can be repeated at the same bounds.
 const READ_ATTEMPTS: usize = 4;
 
@@ -19,6 +21,7 @@ struct History {
     heights: RangeInclusive<Height>,
     end_hash: Hash,
     tip: (Height, Hash),
+    _permit: WorkPermit,
 }
 
 impl History {
@@ -89,6 +92,7 @@ pub(crate) async fn pq_history(
     address: TransparentAddress,
     start: u32,
     end: Option<u32>,
+    permit: WorkPermit,
 ) -> Result<RpcStream<proto::RawTransaction>, Status> {
     let explicit = end.filter(|&height| height != 0);
     if explicit.is_some_and(|height| start > height) {
@@ -105,8 +109,13 @@ pub(crate) async fn pq_history(
     if end == tip.0 && end_hash != tip.1 {
         return Err(Status::unavailable("PQ index disagrees with Zakura tip"));
     }
-    let mut history =
-        History { backend: Arc::clone(&backend), heights: heights.clone(), end_hash, tip };
+    let mut history = History {
+        backend: Arc::clone(&backend),
+        heights: heights.clone(),
+        end_hash,
+        tip,
+        _permit: permit,
+    };
     let mut ids = if heights.is_empty() {
         Vec::new()
     } else {
