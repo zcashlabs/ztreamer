@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-import"
-version = "0.4.6"
+version = "0.4.7"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -49,15 +49,15 @@ zakura-chain.workspace = true
 zakura-rpc.workspace = true
 zakura-state.workspace = true
 zcash_primitives.workspace = true
-ztreamer-blocking = { path = "../blocking", version = "0.4.6" }
-ztreamer-chain = { path = "../chain", version = "0.4.6" }
-ztreamer-embedded = { path = "../embedded", version = "0.4.6", optional = true }
-ztreamer-index = { path = "../index", version = "0.4.6" }
-ztreamer-protocol = { path = "../protocol", version = "0.4.6" }
-ztreamer-remote = { path = "../remote", version = "0.4.6" }
-ztreamer-replicator = { path = "../replicator", version = "0.4.6", optional = true }
-ztreamer-snapshot = { path = "../snapshot", version = "0.4.6" }
-ztreamer-sync = { path = "../sync", version = "0.4.6", optional = true }
+ztreamer-blocking = { path = "../blocking", version = "0.4.7" }
+ztreamer-chain = { path = "../chain", version = "0.4.7" }
+ztreamer-embedded = { path = "../embedded", version = "0.4.7", optional = true }
+ztreamer-index = { path = "../index", version = "0.4.7" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.7" }
+ztreamer-remote = { path = "../remote", version = "0.4.7" }
+ztreamer-replicator = { path = "../replicator", version = "0.4.7", optional = true }
+ztreamer-snapshot = { path = "../snapshot", version = "0.4.7" }
+ztreamer-sync = { path = "../sync", version = "0.4.7", optional = true }
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
