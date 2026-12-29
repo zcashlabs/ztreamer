@@ -1,0 +1,24 @@
+[build.env]
+passthrough = [
+    "CFLAGS",
+    "CXXFLAGS",
+    "RUSTFLAGS",
+    "SOURCE_DATE_EPOCH",
+    "CARGO_PROFILE_RELEASE_LTO",
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+    "CARGO_PROFILE_RELEASE_STRIP",
+]
+
+# Pinned ubuntu:24.04-based musl cross images from cross-rs/cross (include full
+# musl C/C++ toolchains with static libstdc++.a required by embedded RocksDB).
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl@sha256:748507ae349b7fd8895cd6974b48a3b706e4804acbed0bd9d5cd03f72941eccb"
+pre-build = [
+    "apt-get update && apt-get install --yes --no-install-recommends libclang-dev protobuf-compiler && rm -rf /var/lib/apt/lists/*",
+]
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl@sha256:412dac7c4bab575498a6bc06efdc7e4e01f72dcef526e2be1824bf722141e6bd"
+pre-build = [
+    "apt-get update && apt-get install --yes --no-install-recommends libclang-dev protobuf-compiler && rm -rf /var/lib/apt/lists/*",
+]

@@ -44,6 +44,10 @@ strip = true
 debug = false
 incremental = false
 
+[profile.release]
+lto = "thin"
+strip = true
+
 # The fastest portable build, for production: `just maxperf`. Fat LTO with one codegen unit
 # lets the optimizer inline across all crates, so ztreamer's own code runs faster. `panic` stays
 # `unwind`: zakura-network does not compile with `abort`.
