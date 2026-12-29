@@ -20,11 +20,12 @@ mod state_backend;
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use crate::ZakuraClient;
 use lru::LruCache;
+use tokio::sync::Semaphore;
 use zakura_chain::{
     block::{self, Block},
     parameters::Network,
@@ -36,7 +37,7 @@ use ztreamer_backend::{BackendError, Subtrees, TreeState};
 
 use error::NodeCallError;
 use fetched_transaction::FetchedTransaction;
-use node_bytes::FromNodeBytes as _;
+use node_bytes::{DEFAULT_MAX_CONCURRENT_DECODES, FromNodeBytes as _, spawn_bounded_decode};
 use shielded_pool::Pool;
 
 pub use error::RemoteConnectError;
@@ -67,6 +68,8 @@ pub struct RemoteBackend {
     tree_states: Mutex<LruCache<block::Hash, TreeState>>,
     /// The transactions of the latest `getrawmempool` answer. The node mempool bounds it.
     mempool: Mutex<HashMap<transaction::Hash, UnminedTx>>,
+    /// Bounds concurrent blocking decode tasks even when callers cancel awaiting RPC futures.
+    decode_slots: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for RemoteBackend {
@@ -100,6 +103,7 @@ impl RemoteBackend {
             pq_address_index,
             tree_states: Mutex::new(LruCache::new(TREE_CACHE_ENTRIES)),
             mempool: Mutex::default(),
+            decode_slots: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DECODES)),
         })
     }
 
@@ -133,7 +137,7 @@ impl RemoteBackend {
     /// one it asked for.
     async fn fetch_block(&self, block: HashOrHeight) -> Result<Option<Block>, BackendError> {
         match self.node.get_block_hex(block).await {
-            Ok(hex) => Block::from_node_hex(hex).await.map(Some),
+            Ok(hex) => Block::from_node_hex(hex, &self.decode_slots).await.map(Some),
             Err(error) if error.is_block_not_found() => Ok(None),
             Err(error) => Err(NodeCallError(error).into()),
         }
@@ -171,7 +175,7 @@ impl RemoteBackend {
         if fetched.height().is_some() {
             return Ok(None);
         }
-        let unmined = UnminedTx::from(fetched.decode().await?);
+        let unmined = UnminedTx::from(fetched.decode(&self.decode_slots).await?);
         self.lock_mempool().insert(id, unmined.clone());
         Ok(Some(unmined))
     }

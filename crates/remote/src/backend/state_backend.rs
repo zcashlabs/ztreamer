@@ -33,6 +33,7 @@ use super::{
     pq_addresses,
     rpc_tree::RpcTree,
     shielded_pool::{IronwoodPool, OrchardPool, SaplingPool},
+    spawn_bounded_decode,
 };
 
 /// The maximum number of `getrawtransaction` calls at the same time for one mempool read.
@@ -111,7 +112,7 @@ impl StateBackend for RemoteBackend {
         let Some(height) = fetched.height() else {
             return Ok(None);
         };
-        let transaction = Arc::new(fetched.decode().await?);
+        let transaction = Arc::new(fetched.decode(&self.decode_slots).await?);
         Ok(Some(MinedTransaction { transaction: transaction.into(), height }))
     }
 
@@ -126,7 +127,7 @@ impl StateBackend for RemoteBackend {
             return Ok(None);
         };
         let block_hash = fetched.block_hash();
-        let data = fetched.verify_raw().await?;
+        let data = fetched.verify_raw(&self.decode_slots).await?;
         Ok(Some(RawMinedTransaction { data, height, block_hash }))
     }
 
@@ -143,18 +144,14 @@ impl StateBackend for RemoteBackend {
                 response.hash()
             )));
         }
-        let span = tracing::Span::current();
-        let trees = tokio::task::spawn_blocking(move || {
-            span.in_scope(|| {
-                Ok::<_, BackendError>(TreeState {
-                    sapling: RpcTree::from_treestate("Sapling", response.sapling())?,
-                    orchard: RpcTree::from_treestate("Orchard", response.orchard())?,
-                    ironwood: RpcTree::from_treestate("Ironwood", response.ironwood())?,
-                })
+        let trees = spawn_bounded_decode(&self.decode_slots, move || {
+            Ok(TreeState {
+                sapling: RpcTree::from_treestate("Sapling", response.sapling())?,
+                orchard: RpcTree::from_treestate("Orchard", response.orchard())?,
+                ironwood: RpcTree::from_treestate("Ironwood", response.ironwood())?,
             })
         })
-        .await
-        .map_err(|error| BackendError::Unavailable(format!("decode task failed: {error}")))??;
+        .await?;
         self.lock_tree_states().put(hash, trees.clone());
         Ok(trees)
     }
