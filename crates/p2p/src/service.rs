@@ -364,7 +364,7 @@ async fn send_bytes(send: &FramedSend, message: Message, payload: Vec<u8>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zakura_chain::block;
+    use zakura_chain::{block, serialization::BytesInDisplayOrder as _};
     use zakura_network::zakura::framed_channel;
     use ztreamer_chain::{
         codec::{CompactBlockRecord, TreeSizes},
@@ -479,6 +479,39 @@ mod tests {
             assert_eq!(status.code, tonic::Code::NotFound as i32);
         }
         assert_eq!(backend.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn p2p_tree_state_accepts_display_order_hash_only() {
+        let ctx = EphemeralService::empty().await;
+        let block_hash: block::Hash =
+            "00000000008f9ac0112233445566778899aabbccddeeff0011223344a49151fe".parse().unwrap();
+        ctx.follower
+            .publish_head(IndexState::default(), vec![record(0, block_hash, block::Hash([0; 32]))])
+            .unwrap();
+        let service = P2pCompactService::new(ctx.service);
+        let (send, mut recv) = framed_channel(4);
+
+        let display_req =
+            proto::BlockId { height: 0, hash: block_hash.bytes_in_display_order().to_vec() };
+        service
+            .dispatch(Message::GetTreeStateRequest, &display_req.encode_to_vec(), &send)
+            .await
+            .unwrap();
+        let frame = recv.recv().await.unwrap();
+        assert_eq!(frame.message_type, u16::from(Message::GetTreeStateResponse));
+        let state = proto::TreeState::decode(frame.payload.as_slice()).unwrap();
+        assert_eq!(state.hash, block_hash.to_string());
+
+        let internal_req = proto::BlockId { height: 0, hash: block_hash.0.to_vec() };
+        service
+            .dispatch(Message::GetTreeStateRequest, &internal_req.encode_to_vec(), &send)
+            .await
+            .unwrap();
+        let frame = recv.recv().await.unwrap();
+        assert_eq!(frame.message_type, u16::from(Message::ErrorResponse));
+        let status = P2pStatus::decode(frame.payload.as_slice()).unwrap();
+        assert_eq!(status.code, tonic::Code::NotFound as i32);
     }
 
     fn record(height: u32, hash: block::Hash, previous_hash: block::Hash) -> CompactBlockRecord {

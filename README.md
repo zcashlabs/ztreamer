@@ -142,6 +142,9 @@ ztreamerd implements all `lightwallet-protocol` methods, with these differences:
 - `GetBlockRange` accepts transparent and (with `--pq-compact-support`) post-quantum transparent filters, but these requests do not use the index. Do not use ztreamerd for transparent scans.
 - `GetTaddressBalanceStream` accepts up to 10,000 messages per request.
   Repeated addresses count toward the limit. Each address contributes to the balance once.
+- Block-hash byte order matches `lightwalletd`:
+  - **Display (big-endian) byte order**: `GetTreeState` (`BlockID.hash` request bytes and `TreeState.hash` hex string) and `GetSubtreeRoots` (`SubtreeRoot.completingBlockHash`). No internal-order fallback is accepted on `GetTreeState`.
+  - **Internal (little-endian) byte order**: `GetBlock` and `GetBlockNullifiers` (`BlockID.hash` request bytes), `GetLatestBlock` (`BlockID.hash`), and `CompactBlock.hash` / `CompactBlock.prevHash`.
 
 In the embedded mode, ztreamerd serves 24 of the 27 JSON-RPC requests of Zaino direct mode. It does not serve `getblockdeltas`, `getspentinfo` and `gettxoutsetinfo`.
 
