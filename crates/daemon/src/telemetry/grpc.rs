@@ -12,6 +12,8 @@ use tower_http::{
 use tower_layer::{Identity, Stack};
 use tracing::{Span, field::Empty};
 
+use super::GrpcMetricsLayer;
+
 /// The layer that makes a `grpc.request` span for each request of the gRPC server. The span
 /// stays open until the response body ends, thus it covers a server stream. A stream that the
 /// client cancels has no `rpc.grpc.status_code`.
@@ -25,11 +27,11 @@ pub(crate) type GrpcTraceLayer = TraceLayer<
     GrpcSpan,
 >;
 
-/// The gRPC server with [`GrpcTraceLayer`].
-pub(crate) type GrpcServer = Server<Stack<GrpcTraceLayer, Identity>>;
+/// The gRPC server with [`GrpcTraceLayer`] and [`GrpcMetricsLayer`].
+pub(crate) type GrpcServer = Server<Stack<GrpcMetricsLayer, Stack<GrpcTraceLayer, Identity>>>;
 
 /// The services of a [`GrpcServer`].
-pub(crate) type GrpcRouter = Router<Stack<GrpcTraceLayer, Identity>>;
+pub(crate) type GrpcRouter = Router<Stack<GrpcMetricsLayer, Stack<GrpcTraceLayer, Identity>>>;
 
 /// The callbacks of [`GrpcTraceLayer`]: they make the span and record the outcome.
 #[derive(Clone, Copy, Debug)]

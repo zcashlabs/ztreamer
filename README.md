@@ -109,6 +109,17 @@ ztreamerd --zakura-config zakura.toml \
 
 Restart ztreamerd after a certificate change. The Prometheus listener has no TLS. Keep it private, or put it behind a reverse proxy.
 
+### Prometheus gRPC metrics
+
+The Prometheus endpoint (`--metrics-listen`, `/metrics`) exposes per-method gRPC metrics matching `lightwalletd` 0.7.0 / `go-grpc-prometheus` v1.2.0 names, labels, and default histogram buckets so existing dashboards and alerts carry over:
+
+- `grpc_server_started_total{grpc_type,grpc_service,grpc_method}` — counter of started RPCs.
+- `grpc_server_handled_total{grpc_type,grpc_service,grpc_method,grpc_code}` — counter of completed RPCs by gRPC status code (`OK`, `Canceled`, `NotFound`, `InvalidArgument`, `OutOfRange`, `Unavailable`, `Unimplemented`, etc.), recorded once when the response body ends (including streaming calls and client cancellations).
+- `grpc_server_handling_seconds{grpc_type,grpc_service,grpc_method}` — Prometheus histogram (`_bucket`, `_sum`, `_count`) of end-to-end handling duration including response streaming, using `go-grpc-prometheus` default buckets (`0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10` seconds). Other ztreamer histograms remain summaries.
+- `ztreamer_grpc_in_flight{grpc_type,grpc_service,grpc_method}` — gauge of currently active RPCs.
+
+Unrecognized request paths are collapsed to `grpc_type="unknown"`, `grpc_service="unknown"`, `grpc_method="unknown"` to bound label cardinality. Client IP addresses are never recorded in metrics, traces, or logs.
+
 ## Logs and traces
 
 | Flag | Environment | Default | Effect |
