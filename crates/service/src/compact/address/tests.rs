@@ -1155,7 +1155,11 @@ async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_bu
         history: Arc::default(),
     });
     let service = service
-        .with_work_limits(crate::WorkLimits::default().with_address(std::num::NonZeroUsize::new(1)))
+        .with_work_limits(
+            crate::WorkLimits::default()
+                .with_address(std::num::NonZeroUsize::new(1))
+                .with_address_utxo_streams(std::num::NonZeroUsize::new(1)),
+        )
         .with_address_stream_idle_timeout(Duration::from_millis(80));
     let req = proto::GetAddressUtxosArg {
         addresses: vec![pq.to_string()],
@@ -1163,71 +1167,81 @@ async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_bu
         max_entries: 2,
     };
 
-    // 1. Streaming UTXOs holds the single Address permit until EOF, and filters before conversion.
+    // 1. Streaming UTXOs holds its own AddressUtxoStream permit until EOF without blocking unary
+    // balance or unary UTXO queries on WorkClass::Address.
     let mut stream = service.address_utxos_stream(req.clone()).await.unwrap();
-    assert!(
+    assert_eq!(
         tokio::time::timeout(
-            Duration::from_millis(50),
+            Duration::from_secs(1),
             service.taddress_balance(vec![pq.to_string()]),
         )
         .await
-        .is_err(),
-        "open UTXO stream must hold the address permit"
+        .expect("open UTXO stream must not block unary balance queries")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), service.address_utxos(req.clone()))
+            .await
+            .expect("open UTXO stream must not block unary UTXO queries")
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), service.address_utxos_stream(req.clone()))
+            .await
+            .is_err(),
+        "second UTXO stream must wait while first holds the AddressUtxoStream permit"
     );
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.height, 10);
-    // Still holding permit between item 1 and item 2.
+    // Still holding the UTXO stream permit between item 1 and item 2.
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            service.taddress_balance(vec![pq.to_string()]),
-        )
-        .await
-        .is_err(),
-        "UTXO stream must keep holding the permit until drained"
+        tokio::time::timeout(Duration::from_millis(50), service.address_utxos_stream(req.clone()))
+            .await
+            .is_err(),
+        "UTXO stream must keep holding the AddressUtxoStream permit until drained"
     );
     let second = stream.next().await.unwrap().unwrap();
     assert_eq!(second.height, 20);
     assert!(stream.next().await.is_none());
-    assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            service.taddress_balance(vec![pq.to_string()]),
-        )
-        .await
-        .expect("address permit must release after UTXO stream reaches EOF")
-        .unwrap()
-        .value_zat,
-        1_000
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), service.address_utxos_stream(req.clone()))
+            .await
+            .expect("AddressUtxoStream permit must release after UTXO stream reaches EOF")
+            .unwrap(),
     );
 
-    // 2. Dropping an active UTXO stream releases the permit immediately.
+    // 2. Dropping an active UTXO stream releases its permit immediately.
     let dropped_stream = service.address_utxos_stream(req.clone()).await.unwrap();
     drop(dropped_stream);
-    assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            service.taddress_balance(vec![pq.to_string()]),
-        )
-        .await
-        .expect("dropping UTXO stream must release address permit")
-        .unwrap()
-        .value_zat,
-        1_000
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), service.address_utxos_stream(req.clone()))
+            .await
+            .expect("dropping UTXO stream must release AddressUtxoStream permit")
+            .unwrap(),
     );
 
-    // 3. Stalled unpolled UTXO stream releases the permit after idle timeout.
+    // 3. Stalled unpolled UTXO stream never blocks balance and releases its permit on idle timeout.
     let mut stalled = service.address_utxos_stream(req.clone()).await.unwrap();
     assert_eq!(
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(1),
             service.taddress_balance(vec![pq.to_string()]),
         )
         .await
-        .expect("idle timeout must release permit on unpolled UTXO stream")
+        .expect("stalled UTXO stream must not block balance")
         .unwrap()
         .value_zat,
         1_000
+    );
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), service.address_utxos_stream(req.clone()))
+            .await
+            .expect("idle timeout must release permit on unpolled UTXO stream")
+            .unwrap(),
     );
     assert_eq!(stalled.next().await.unwrap().unwrap_err().code(), tonic::Code::DeadlineExceeded);
 
@@ -1242,15 +1256,17 @@ async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_bu
     let stream_err = capped_stream.next().await.unwrap().unwrap_err();
     assert_eq!(stream_err.code(), tonic::Code::ResourceExhausted);
     // Erroring releases the permit immediately.
-    assert_eq!(
+    drop(
         tokio::time::timeout(
             Duration::from_secs(1),
-            capped.taddress_balance(vec![pq.to_string()]),
+            capped.address_utxos_stream(proto::GetAddressUtxosArg {
+                addresses: vec![pq.to_string()],
+                start_height: 10,
+                max_entries: 1,
+            }),
         )
         .await
-        .expect("byte-budget error must release address permit")
-        .unwrap()
-        .value_zat,
-        1_000
+        .expect("byte-budget error must release AddressUtxoStream permit")
+        .unwrap(),
     );
 }

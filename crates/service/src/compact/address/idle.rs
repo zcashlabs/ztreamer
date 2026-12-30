@@ -64,7 +64,9 @@ where
     S: Stream<Item = Result<T, Status>> + Send + 'static,
 {
     let (pull_tx, mut pull_rx) = mpsc::channel::<()>(1);
-    let (item_tx, item_rx) = mpsc::channel::<Result<T, Status>>(1);
+    // Capacity 2 so a timeout `Err(DEADLINE_EXCEEDED)` always fits behind an unread item under
+    // HTTP/2 backpressure instead of being silently dropped.
+    let (item_tx, item_rx) = mpsc::channel::<Result<T, Status>>(2);
 
     let driver = async move {
         let _permit = permit;

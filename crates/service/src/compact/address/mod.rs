@@ -110,7 +110,7 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<Vec<proto::GetAddressUtxosReply>, Status> {
-        let (utxos, _permit) = self.fetch_filtered_utxos(request).await?;
+        let (utxos, _permit) = self.fetch_filtered_utxos(request, WorkClass::Address).await?;
         let max_bytes = self.utxo_max_response_bytes;
         let mut total_bytes = 0usize;
         let mut replies = Vec::with_capacity(utxos.len());
@@ -129,7 +129,8 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<RpcStream<proto::GetAddressUtxosReply>, Status> {
-        let (utxos, permit) = self.fetch_filtered_utxos(request).await?;
+        let (utxos, permit) =
+            self.fetch_filtered_utxos(request, WorkClass::AddressUtxoStream).await?;
         let max_bytes = self.utxo_max_response_bytes;
         let mut total_bytes = 0usize;
         let mut iter = utxos.into_iter();
@@ -151,6 +152,7 @@ impl CompactService {
     async fn fetch_filtered_utxos(
         &self,
         request: proto::GetAddressUtxosArg,
+        work_class: WorkClass,
     ) -> Result<(Vec<AddressUtxo>, WorkPermit), Status> {
         if request.addresses.len() > MAX_UTXO_ADDRESSES {
             return Err(Status::invalid_argument(format!(
@@ -160,7 +162,7 @@ impl CompactService {
         }
         let addresses = self.parse_addresses(request.addresses)?;
         self.check_address_support(&addresses)?;
-        let permit = self.work_limit(WorkClass::Address).admit().await?;
+        let permit = self.work_limit(work_class).admit().await?;
         let mut utxos = self.backend.address_utxos(addresses).await?;
         utxos.retain(|utxo| u64::from(utxo.height.0) >= request.start_height);
         if let Ok(limit) = usize::try_from(request.max_entries)
