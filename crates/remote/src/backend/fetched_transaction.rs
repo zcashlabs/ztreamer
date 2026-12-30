@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zakura_chain::{
     block,
     transaction::{self, Transaction},
@@ -48,9 +48,15 @@ impl FetchedTransaction {
         self.block_hash
     }
 
-    /// Decodes the transaction. Its id must be the id of the request.
-    pub(crate) async fn decode(self, slots: &Arc<Semaphore>) -> Result<Transaction, BackendError> {
-        let transaction = Transaction::from_node_hex(self.hex, slots).await?;
+    /// Decodes the transaction. Its id must be the id of the request. Any `fetch_permit` stays
+    /// held inside the blocking task until decoding completes.
+    pub(crate) async fn decode(
+        self,
+        slots: &Arc<Semaphore>,
+        fetch_permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<Transaction, BackendError> {
+        let transaction =
+            Transaction::from_node_hex_with_guard(self.hex, slots, fetch_permit).await?;
         if transaction.hash() != self.id {
             return Err(BackendError::Unexpected(format!(
                 "remote zakura sent transaction {} for {}",
@@ -63,7 +69,12 @@ impl FetchedTransaction {
 
     /// Verifies that the raw transaction bytes decode completely to `self.id` without trailing
     /// bytes and returns those raw bytes without re-serializing the decoded transaction.
-    pub(crate) async fn verify_raw(self, slots: &Arc<Semaphore>) -> Result<Vec<u8>, BackendError> {
+    /// Any `fetch_permit` is moved into the blocking task so it stays held through decode.
+    pub(crate) async fn verify_raw(
+        self,
+        slots: &Arc<Semaphore>,
+        fetch_permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<Vec<u8>, BackendError> {
         const MAX_TRANSACTION_BYTES: usize = 2_000_000;
 
         if self.hex.len() > MAX_TRANSACTION_BYTES * 2 {
@@ -75,6 +86,7 @@ impl FetchedTransaction {
         let hex = self.hex;
         let expected = self.id;
         spawn_bounded_decode(slots, move || {
+            let _fetch_permit = fetch_permit;
             let raw = decode_hex(&hex).map_err(|error| {
                 BackendError::Unexpected(format!(
                     "remote zakura sent invalid transaction hex: {error}"

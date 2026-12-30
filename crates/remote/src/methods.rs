@@ -299,6 +299,19 @@ impl ZakuraClient {
         self.call(Method::GetAddressUtxos, (request,)).await
     }
 
+    /// `getaddressutxos` decoded directly through `seed`, allowing callers to filter and bound
+    /// outputs without materializing the full node response vector.
+    pub(crate) async fn get_address_utxos_with_seed<S, R>(
+        &self,
+        request: &GetAddressUtxosRequest,
+        seed: S,
+    ) -> Result<R, RpcError>
+    where
+        S: Clone + for<'de> DeserializeSeed<'de, Value = R>,
+    {
+        self.rpc.call_with_seed(Method::GetAddressUtxos.name(), (request,), seed).await
+    }
+
     /// `getstandardfee`: the fee per logical action that the node recommends.
     pub async fn get_standard_fee(&self) -> Result<StandardFee, RpcError> {
         self.call(Method::GetStandardFee, ()).await.map(|answer: GetStandardFeeResponse| {

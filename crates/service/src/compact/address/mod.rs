@@ -1,20 +1,29 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
 mod history;
+mod idle;
 
 use std::collections::HashSet;
 
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use futures_util::stream;
+use prost::Message as _;
 use tonic::Status;
-use tracing::Instrument;
 use zakura_chain::block;
-use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
+use ztreamer_backend::{AddressUtxo, AddressUtxoFilter, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
-use super::{CompactService, RpcStream, work_limit::WorkClass};
+pub use self::idle::DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT;
+use self::idle::{eager_idle_guarded_stream, idle_guarded_stream};
+use super::{
+    CompactService, RpcStream,
+    work_limit::{WorkClass, WorkPermit},
+};
 
 const MAX_UTXO_ADDRESSES: usize = 1_000;
+
+/// Default maximum encoded protobuf bytes returned by one `GetAddressUtxos` or
+/// `GetAddressUtxosStream` response (16 MiB).
+pub const MAX_UTXO_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 impl CompactService {
     pub(crate) async fn taddress_transactions(
@@ -37,12 +46,13 @@ impl CompactService {
         };
         let raw_start = endpoint(range.start)?;
         let raw_end = endpoint(range.end)?;
-        let permit = self.work_limit(WorkClass::Address).admit().await?;
+        let permit = self.work_limit(WorkClass::AddressHistory).admit().await?;
+        let idle_timeout = self.address_stream_idle_timeout;
         if address.is_pq() {
             let start =
                 raw_start.ok_or_else(|| Status::invalid_argument("range.start is required"))?;
-            return history::pq_history(self.backend.clone(), address, start, raw_end, permit)
-                .await;
+            let stream = history::pq_history(self.backend.clone(), address, start, raw_end).await?;
+            return Ok(idle_guarded_stream(stream, permit, idle_timeout));
         }
         let tip = self.zakura_tip().await?;
         let mut start = raw_start.map_or(0, |height| height.min(tip));
@@ -59,38 +69,21 @@ impl CompactService {
             .await?;
 
         let service = self.clone();
-        let (sender, receiver) = mpsc::channel(1);
-        let producer = async move {
-            let _permit = permit;
-            for hash in transactions {
-                let outcome = tokio::select! {
-                    biased;
-                    () = sender.closed() => return,
-                    outcome = service.mined_transaction(hash) => outcome,
+        let inner = stream::try_unfold(
+            (service, transactions.into_iter()),
+            |(service, mut ids)| async move {
+                let Some(hash) = ids.next() else {
+                    return Ok(None);
                 };
-                match outcome {
-                    Ok(Some(transaction)) => {
-                        if sender.send(Ok(transaction)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = sender
-                            .send(Err(Status::unavailable(
-                                "Zakura address index referenced a missing transaction",
-                            )))
-                            .await;
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error)).await;
-                        return;
-                    }
+                match service.mined_history_transaction(hash).await? {
+                    Some(transaction) => Ok(Some((transaction, (service, ids)))),
+                    None => Err(Status::unavailable(
+                        "Zakura address index referenced a missing transaction",
+                    )),
                 }
-            }
-        };
-        tokio::spawn(producer.in_current_span());
-        Ok(Box::pin(ReceiverStream::new(receiver)))
+            },
+        );
+        Ok(eager_idle_guarded_stream(inner, permit, idle_timeout))
     }
 
     pub(crate) async fn taddress_balance(
@@ -117,6 +110,25 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<Vec<proto::GetAddressUtxosReply>, Status> {
+        let (replies, _permit) = self.fetch_filtered_utxos(request, WorkClass::Address).await?;
+        Ok(replies)
+    }
+
+    pub(crate) async fn address_utxos_stream(
+        &self,
+        request: proto::GetAddressUtxosArg,
+    ) -> Result<RpcStream<proto::GetAddressUtxosReply>, Status> {
+        let (replies, permit) =
+            self.fetch_filtered_utxos(request, WorkClass::AddressUtxoStream).await?;
+        let inner = tokio_stream::iter(replies.into_iter().map(Ok));
+        Ok(idle_guarded_stream(inner, permit, self.address_stream_idle_timeout))
+    }
+
+    async fn fetch_filtered_utxos(
+        &self,
+        request: proto::GetAddressUtxosArg,
+        work_class: WorkClass,
+    ) -> Result<(Vec<proto::GetAddressUtxosReply>, WorkPermit), Status> {
         if request.addresses.len() > MAX_UTXO_ADDRESSES {
             return Err(Status::invalid_argument(format!(
                 "too many addresses: {} exceeds {MAX_UTXO_ADDRESSES}",
@@ -125,15 +137,34 @@ impl CompactService {
         }
         let addresses = self.parse_addresses(request.addresses)?;
         self.check_address_support(&addresses)?;
-        let _permit = self.work_limit(WorkClass::Address).admit().await?;
-        let utxos = self.backend.address_utxos(addresses).await?;
-        let limit = usize::try_from(request.max_entries).unwrap_or(usize::MAX);
-        utxos
-            .into_iter()
-            .filter(|utxo| u64::from(utxo.height.0) >= request.start_height)
-            .take(if limit == 0 { usize::MAX } else { limit })
-            .map(utxo_reply)
-            .collect()
+        let permit = self.work_limit(work_class).admit().await?;
+        let max_bytes = self.utxo_max_response_bytes;
+        let filter = AddressUtxoFilter {
+            start_height: request.start_height,
+            max_entries: usize::try_from(request.max_entries).ok().filter(|&limit| limit > 0),
+            max_bytes: Some(max_bytes),
+        };
+        let utxos = self.backend.address_utxos_filtered(addresses, filter).await?;
+        // Defense in depth: re-apply exact protobuf byte budget and filter bounds even for custom
+        // `StateBackend` implementations, before returning to unary or streaming callers so no
+        // over-budget vector is ever retained.
+        let mut total_bytes = 0usize;
+        let mut replies = Vec::new();
+        for utxo in utxos {
+            if u64::from(utxo.height.0) < filter.start_height {
+                continue;
+            }
+            if filter.max_entries.is_some_and(|limit| replies.len() >= limit) {
+                break;
+            }
+            let reply = utxo_reply(utxo)?;
+            total_bytes = total_bytes.saturating_add(reply.encoded_len());
+            if total_bytes > max_bytes {
+                return Err(utxo_budget_exceeded(max_bytes));
+            }
+            replies.push(reply);
+        }
+        Ok((replies, permit))
     }
 
     fn parse_addresses(
@@ -164,6 +195,10 @@ impl CompactService {
             .map(|height| height.0)
             .ok_or_else(|| Status::unavailable("Zakura chain is empty"))
     }
+}
+
+fn utxo_budget_exceeded(limit: usize) -> Status {
+    Status::resource_exhausted(format!("UTXO response exceeds {limit} bytes"))
 }
 
 fn utxo_reply(utxo: AddressUtxo) -> Result<proto::GetAddressUtxosReply, Status> {

@@ -27,4 +27,4 @@ pub use state_backend::{
 };
 pub use submission::{Rejection, Submission};
 pub use transparent_address::{ParseTransparentAddressError, PqLock, TransparentAddress};
-pub use utxo::{AddressUtxo, AddressUtxoOutput};
+pub use utxo::{AddressUtxo, AddressUtxoFilter, AddressUtxoOutput};

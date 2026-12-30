@@ -961,7 +961,7 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
 }
 
 #[tokio::test]
-async fn pq_history_holds_address_work_permit_until_stream_completes() {
+async fn pq_history_holds_history_work_permit_without_blocking_balance_or_utxos() {
     let pq = sample_pq_address(&Network::Mainnet);
     let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
     let tx = Arc::clone(&block.transactions[0]);
@@ -979,7 +979,9 @@ async fn pq_history_holds_address_work_permit_until_stream_completes() {
         history,
     });
     let service = service.with_work_limits(
-        crate::WorkLimits::default().with_address(std::num::NonZeroUsize::new(1)),
+        crate::WorkLimits::default()
+            .with_address(std::num::NonZeroUsize::new(1))
+            .with_address_history(std::num::NonZeroUsize::new(1)),
     );
     let filter = proto::TransparentAddressBlockFilter {
         address: pq.to_string(),
@@ -990,29 +992,434 @@ async fn pq_history_holds_address_work_permit_until_stream_completes() {
         }),
     };
 
-    // Holding one PQ history stream occupies the single address work slot.
-    let mut stream = service.taddress_transactions(filter).await.unwrap();
+    // Holding one PQ history stream occupies the single address-history slot.
+    let mut stream = service.taddress_transactions(filter.clone()).await.unwrap();
 
-    // A second concurrent address RPC waits while the first stream holds the slot.
-    let blocked = tokio::time::timeout(
-        Duration::from_millis(50),
-        service.taddress_balance(vec![pq.to_string()]),
-    )
-    .await;
-    assert!(blocked.is_err(), "second address RPC should wait while PQ history stream is open");
-
-    // Draining the stream through EOF releases the slot so subsequent address calls succeed.
-    let first = stream.next().await.unwrap().unwrap();
-    assert_eq!(first.height, 50);
-    assert!(stream.next().await.is_none());
-    drop(stream);
-
+    // Balance and UTXO lookups keep their own reserved address pool and succeed immediately.
     let balance = tokio::time::timeout(
         Duration::from_secs(1),
         service.taddress_balance(vec![pq.to_string()]),
     )
     .await
-    .expect("address work slot should be free after stream drops")
+    .expect("balance must not be blocked by saturated history pool")
     .unwrap();
     assert_eq!(balance.value_zat, 0);
+    let utxos = tokio::time::timeout(
+        Duration::from_secs(1),
+        service.address_utxos(proto::GetAddressUtxosArg {
+            addresses: vec![pq.to_string()],
+            start_height: 0,
+            max_entries: 0,
+        }),
+    )
+    .await
+    .expect("UTXOs must not be blocked by saturated history pool")
+    .unwrap();
+    assert!(utxos.is_empty());
+
+    // A second concurrent history stream waits while the first holds the history slot.
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(50), service.taddress_transactions(filter))
+            .await;
+    assert!(blocked.is_err(), "second history stream should wait while first stream is open");
+
+    // Draining the stream through EOF releases the history slot.
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.height, 50);
+    assert!(stream.next().await.is_none());
+    drop(stream);
+
+    let next = tokio::time::timeout(
+        Duration::from_secs(1),
+        service.taddress_transactions(proto::TransparentAddressBlockFilter {
+            address: pq.to_string(),
+            range: Some(proto::BlockRange {
+                start: Some(proto::BlockId { height: 1, hash: Vec::new() }),
+                end: Some(proto::BlockId { height: 100, hash: Vec::new() }),
+                pool_types: Vec::new(),
+            }),
+        }),
+    )
+    .await
+    .expect("history work slot should be free after stream finishes")
+    .unwrap();
+    drop(next);
+}
+
+#[tokio::test]
+async fn stalled_history_stream_releases_permit_on_idle_timeout_even_without_polling() {
+    let pq = sample_pq_address(&Network::Mainnet);
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    let tx = Arc::clone(&block.transactions[0]);
+    let history = Arc::new(Mutex::new(HistoryState {
+        tip: 100,
+        indexed: 100,
+        fork: 1,
+        transactions: vec![(50, Arc::clone(&tx)), (51, tx)],
+        lookups: Vec::new(),
+    }));
+    let (service, _dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: None,
+        utxos: Vec::new(),
+        history,
+    });
+    let service = service
+        .with_work_limits(
+            crate::WorkLimits::default()
+                .with_address(std::num::NonZeroUsize::new(1))
+                .with_address_history(std::num::NonZeroUsize::new(1)),
+        )
+        .with_address_stream_idle_timeout(Duration::from_millis(80));
+    let filter = proto::TransparentAddressBlockFilter {
+        address: pq.to_string(),
+        range: Some(proto::BlockRange {
+            start: Some(proto::BlockId { height: 1, hash: Vec::new() }),
+            end: Some(proto::BlockId { height: 100, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    };
+
+    // Case 1: Client opens a stream and NEVER polls it.
+    let mut never_polled = service.taddress_transactions(filter.clone()).await.unwrap();
+    // Balance still succeeds immediately on the isolated address pool.
+    assert_eq!(service.taddress_balance(vec![pq.to_string()]).await.unwrap().value_zat, 0);
+
+    // Without polling `never_polled`, the independent idle timer drops the producer and frees the
+    // history permit so a subsequent history RPC succeeds.
+    let mut replacement =
+        tokio::time::timeout(Duration::from_secs(2), service.taddress_transactions(filter.clone()))
+            .await
+            .expect("idle timeout must release permit even when stalled stream is never polled")
+            .unwrap();
+    // Polling the abandoned stream later surfaces DEADLINE_EXCEEDED rather than silent truncation.
+    let err = never_polled.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Case 2: Client reads the first item and then stalls without polling the second.
+    let first = replacement.next().await.unwrap().unwrap();
+    assert_eq!(first.height, 50);
+    let second_replacement =
+        tokio::time::timeout(Duration::from_secs(2), service.taddress_transactions(filter))
+            .await
+            .expect("idle timeout must release permit when client stalls mid-stream")
+            .unwrap();
+    let err = replacement.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(second_replacement);
+
+    // Case 3: Legacy (eager) history stream that is never polled also releases its permit.
+    let legacy_filter = proto::TransparentAddressBlockFilter {
+        address: "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_owned(),
+        range: Some(proto::BlockRange {
+            start: Some(proto::BlockId { height: 1, hash: Vec::new() }),
+            end: Some(proto::BlockId { height: 100, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    };
+    let mut legacy_stalled = service.taddress_transactions(legacy_filter.clone()).await.unwrap();
+    let legacy_next =
+        tokio::time::timeout(Duration::from_secs(2), service.taddress_transactions(legacy_filter))
+            .await
+            .expect("idle timeout must release permit on unpolled legacy history stream")
+            .unwrap();
+    let err = legacy_stalled.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(legacy_next);
+}
+
+#[tokio::test]
+async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_budget() {
+    let pq = sample_pq_address(&Network::Mainnet);
+    let make_utxo = |height: u32, index: u32, value: u64| AddressUtxo {
+        address: pq,
+        outpoint: transparent::OutPoint { hash: transaction::Hash([height as u8; 32]), index },
+        output: AddressUtxoOutput::Pq {
+            value: Amount::<NonNegative>::try_from(value).unwrap(),
+            lock: pq.pq_lock().unwrap(),
+        },
+        height: block::Height(height),
+    };
+    let utxos = vec![
+        // Filtered out by start_height=10 before conversion; u32::MAX index would fail conversion.
+        make_utxo(5, u32::MAX, 100),
+        make_utxo(10, 0, 200),
+        make_utxo(20, 1, 300),
+        // Filtered out by max_entries=2 before conversion; u32::MAX index would fail conversion.
+        make_utxo(30, u32::MAX, 400),
+    ];
+    let (service, _dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: None,
+        utxos,
+        history: Arc::default(),
+    });
+    let service = service
+        .with_work_limits(
+            crate::WorkLimits::default()
+                .with_address(std::num::NonZeroUsize::new(1))
+                .with_address_utxo_streams(std::num::NonZeroUsize::new(1)),
+        )
+        .with_address_stream_idle_timeout(Duration::from_millis(80));
+    let req = proto::GetAddressUtxosArg {
+        addresses: vec![pq.to_string()],
+        start_height: 10,
+        max_entries: 2,
+    };
+
+    // 1. Streaming UTXOs holds its own AddressUtxoStream permit until EOF without blocking unary
+    // balance or unary UTXO queries on WorkClass::Address.
+    let mut stream = service.address_utxos_stream(req.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .expect("open UTXO stream must not block unary balance queries")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), service.address_utxos(req.clone()))
+            .await
+            .expect("open UTXO stream must not block unary UTXO queries")
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), service.address_utxos_stream(req.clone()))
+            .await
+            .is_err(),
+        "second UTXO stream must wait while first holds the AddressUtxoStream permit"
+    );
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.height, 10);
+    // Still holding the UTXO stream permit between item 1 and item 2.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), service.address_utxos_stream(req.clone()))
+            .await
+            .is_err(),
+        "UTXO stream must keep holding the AddressUtxoStream permit until drained"
+    );
+    let second = stream.next().await.unwrap().unwrap();
+    assert_eq!(second.height, 20);
+    assert!(stream.next().await.is_none());
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), service.address_utxos_stream(req.clone()))
+            .await
+            .expect("AddressUtxoStream permit must release after UTXO stream reaches EOF")
+            .unwrap(),
+    );
+
+    // 2. Dropping an active UTXO stream releases its permit immediately.
+    let dropped_stream = service.address_utxos_stream(req.clone()).await.unwrap();
+    drop(dropped_stream);
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), service.address_utxos_stream(req.clone()))
+            .await
+            .expect("dropping UTXO stream must release AddressUtxoStream permit")
+            .unwrap(),
+    );
+
+    // 3. Stalled unpolled UTXO stream never blocks balance and releases its permit on idle timeout.
+    let mut stalled = service.address_utxos_stream(req.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .expect("stalled UTXO stream must not block balance")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), service.address_utxos_stream(req.clone()))
+            .await
+            .expect("idle timeout must release permit on unpolled UTXO stream")
+            .unwrap(),
+    );
+    assert_eq!(stalled.next().await.unwrap().unwrap_err().code(), tonic::Code::DeadlineExceeded);
+
+    // 4. Response byte cap enforces ResourceExhausted up front on both unary and streaming paths,
+    // never retaining an over-budget vector in the stream iterator.
+    let one_len = prost::Message::encoded_len(&first);
+    let capped = service.clone().with_utxo_max_response_bytes(one_len);
+    let unary_err = capped.address_utxos(req.clone()).await.unwrap_err();
+    assert_eq!(unary_err.code(), tonic::Code::ResourceExhausted);
+
+    let stream_err = capped.address_utxos_stream(req).await.err().unwrap();
+    assert_eq!(stream_err.code(), tonic::Code::ResourceExhausted);
+    // Rejecting up front releases the AddressUtxoStream permit immediately.
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            capped.address_utxos_stream(proto::GetAddressUtxosArg {
+                addresses: vec![pq.to_string()],
+                start_height: 10,
+                max_entries: 1,
+            }),
+        )
+        .await
+        .expect("byte-budget error must release AddressUtxoStream permit")
+        .unwrap(),
+    );
+
+    // 5. Backend estimated_encoded_bytes is always a conservative lower bound of prost encoded_len.
+    let legacy_addr = TransparentAddress::parse(LEGACY_MAINNET_ADDRESS, &Network::Mainnet).unwrap();
+    let legacy_utxo = AddressUtxo {
+        address: legacy_addr,
+        outpoint: transparent::OutPoint { hash: transaction::Hash([0x11; 32]), index: 0 },
+        output: AddressUtxoOutput::Legacy(transparent::Output {
+            value: Amount::<NonNegative>::try_from(1u64).unwrap(),
+            lock_script: transparent::Script::new(&[0x76, 0xa9]),
+        }),
+        height: block::Height(1),
+    };
+    let pq_utxo = make_utxo(10, 0, 200);
+    assert!(
+        legacy_utxo.estimated_encoded_bytes()
+            <= prost::Message::encoded_len(&super::utxo_reply(legacy_utxo).unwrap())
+    );
+    assert!(
+        pq_utxo.estimated_encoded_bytes()
+            <= prost::Message::encoded_len(&super::utxo_reply(pq_utxo).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn remote_point_lookup_flood_does_not_starve_pq_history() {
+    use serde_json::json;
+    use tokio::sync::Notify;
+    use zakura_rpc::client::{GetBlockchainInfoResponse, TransactionObject};
+    use ztreamer_remote::{
+        RemoteBackend, RpcClient, RpcCode, ZakuraClient,
+        test_utils::{MockNode, Reply},
+    };
+
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    let history_tx = block.transactions[0].clone();
+    let history_id = history_tx.hash().to_string();
+    let slow_point_hash = transaction::Hash([0xaa; 32]);
+    let slow_point_id = slow_point_hash.to_string();
+    let queued_point_hash = transaction::Hash([0xbb; 32]);
+    let excess_point_hash = transaction::Hash([0xcc; 32]);
+    let entered = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+
+    let mock = MockNode::start(move |_, request| {
+        let params = &request.body["params"];
+        let result = match request.body["method"].as_str().unwrap() {
+            "getblockchaininfo" => {
+                let mut info = json!(GetBlockchainInfoResponse::default());
+                info["blocks"] = json!(100);
+                info["bestblockhash"] = json!(block::Hash([100; 32]).to_string());
+                info
+            }
+            "getblockcount" => json!(100),
+            "getblockhash" if params[0] == 0 => json!(Network::Mainnet.genesis_hash().to_string()),
+            "getblockhash" => {
+                json!(block::Hash([params[0].as_u64().unwrap() as u8; 32]).to_string())
+            }
+            "getaddressbalance" => json!({"balance": 0, "received": 0}),
+            "getaddresstxids" if params[0]["start"] == 99 => json!([history_id]),
+            "getaddresstxids" | "getaddressutxos" => json!([]),
+            "getrawtransaction" if params[0] == slow_point_id => {
+                entered_clone.notify_one();
+                return Reply::Delay(
+                    Duration::from_millis(300),
+                    Box::new(Reply::Error {
+                        code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                        message: "not found",
+                    }),
+                );
+            }
+            "getrawtransaction" if params[0] == history_id => {
+                json!(TransactionObject::from_transaction(
+                    &history_tx,
+                    Some(block::Height(99)),
+                    Some(1),
+                    &Network::Mainnet,
+                    None,
+                    Some(block::Hash([99; 32])),
+                    Some(true),
+                    history_tx.hash(),
+                ))
+            }
+            "getrawtransaction" => {
+                return Reply::Error {
+                    code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                    message: "not found",
+                };
+            }
+            _ => return Reply::Close,
+        };
+        Reply::Result(result)
+    })
+    .await;
+
+    let node = ZakuraClient::new(RpcClient::new(mock.config()).unwrap());
+    let backend = RemoteBackend::connect(node, Network::Mainnet)
+        .await
+        .unwrap()
+        .with_tx_fetch_budget(1, 1)
+        .with_history_tx_fetch_budget(1, 1);
+    let ctx = crate::test_utils::EphemeralService::with_backend(&[], None, backend).await;
+    let service = ctx.service;
+
+    // Saturate the point-lookup GetTransaction fetch budget (1 active + 1 waiter).
+    let slow_lookup = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .transaction(proto::TxFilter {
+                    hash: slow_point_hash.0.to_vec(),
+                    ..Default::default()
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+    let queued_lookup = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .transaction(proto::TxFilter {
+                    hash: queued_point_hash.0.to_vec(),
+                    ..Default::default()
+                })
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Excess point lookup fails immediately with Unavailable.
+    let err = service
+        .transaction(proto::TxFilter { hash: excess_point_hash.0.to_vec(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+
+    // Concurrent PQ history stream still fetches and yields its transaction without waiting.
+    let mut rows = tokio::time::timeout(
+        Duration::from_millis(200),
+        service.taddress_transactions(pq_request(99, Some(100))),
+    )
+    .await
+    .expect("point-lookup saturation must not block PQ history open")
+    .unwrap();
+    let row = tokio::time::timeout(Duration::from_millis(200), rows.next())
+        .await
+        .expect("point-lookup saturation must not block PQ history transaction fetch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.height, 99);
+    assert!(rows.next().await.is_none());
+
+    let _ = slow_lookup.await.unwrap();
+    let _ = queued_lookup.await.unwrap();
 }

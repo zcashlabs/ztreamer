@@ -15,21 +15,20 @@ use zakura_chain::{
     transparent,
 };
 use zakura_rpc::{
-    client::{
-        GetAddressBalanceRequest, GetAddressTxIdsRequest, GetAddressUtxosResponse,
-        GetRawMempoolResponse,
-    },
+    client::{GetAddressBalanceRequest, GetAddressTxIdsRequest, GetRawMempoolResponse},
     methods::GetAddressUtxosRequest,
 };
 use zakura_state::HashOrHeight;
 use ztreamer_backend::{
-    AddressUtxo, BackendError, BlockHandle, MinedTransaction, RawMinedTransaction, Rejection,
-    StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, AddressUtxoFilter, BackendError, BlockHandle, MinedTransaction,
+    RawMinedTransaction, Rejection, StandardFee, StateBackend, Submission, Subtrees,
+    TransparentAddress, TreeState,
 };
 
 use super::{
     RemoteBackend,
     error::NodeCallError,
+    node_bytes::FetchBudget,
     pq_addresses,
     rpc_tree::RpcTree,
     shielded_pool::{IronwoodPool, OrchardPool, SaplingPool},
@@ -106,13 +105,14 @@ impl StateBackend for RemoteBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
+        let fetch_permit = self.tx_fetch_budget.acquire().await?;
         let Some(fetched) = self.fetch_transaction(hash).await? else {
             return Ok(None);
         };
         let Some(height) = fetched.height() else {
             return Ok(None);
         };
-        let transaction = Arc::new(fetched.decode(&self.decode_slots).await?);
+        let transaction = Arc::new(fetched.decode(&self.decode_slots, Some(fetch_permit)).await?);
         Ok(Some(MinedTransaction { transaction: transaction.into(), height }))
     }
 
@@ -120,15 +120,14 @@ impl StateBackend for RemoteBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<RawMinedTransaction>, BackendError> {
-        let Some(fetched) = self.fetch_transaction(hash).await? else {
-            return Ok(None);
-        };
-        let Some(height) = fetched.height() else {
-            return Ok(None);
-        };
-        let block_hash = fetched.block_hash();
-        let data = fetched.verify_raw(&self.decode_slots).await?;
-        Ok(Some(RawMinedTransaction { data, height, block_hash }))
+        fetch_raw_transaction(self, hash, &self.tx_fetch_budget).await
+    }
+
+    async fn history_raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        fetch_raw_transaction(self, hash, &self.history_tx_fetch_budget).await
     }
 
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
@@ -235,17 +234,27 @@ impl StateBackend for RemoteBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError> {
+        self.address_utxos_filtered(addresses, AddressUtxoFilter::default()).await
+    }
+
+    async fn address_utxos_filtered(
+        &self,
+        addresses: HashSet<TransparentAddress>,
+        filter: AddressUtxoFilter,
+    ) -> Result<Vec<AddressUtxo>, BackendError> {
         require_address_index(self.pq_address_index, &addresses)?;
         let request =
             GetAddressUtxosRequest::new(addresses.iter().map(ToString::to_string).collect(), false);
-        let utxos = match self.node.get_address_utxos(&request).await.map_err(NodeCallError)? {
-            GetAddressUtxosResponse::Utxos(utxos) => utxos,
-            GetAddressUtxosResponse::UtxosAndChainInfo(object) => object.utxos().clone(),
-        };
-        utxos
-            .iter()
-            .map(|utxo| pq_addresses::indexed_coin(utxo, &self.network, &addresses))
-            .collect()
+        let seed = pq_addresses::FilteredUtxosSeed::new(&self.network, &addresses, filter);
+        match self.node.get_address_utxos_with_seed(&request, seed.clone()).await {
+            Ok(utxos) => Ok(utxos),
+            Err(error) => {
+                if let Some(aborted) = seed.take_abort_error() {
+                    return Err(aborted);
+                }
+                Err(NodeCallError(error).into())
+            }
+        }
     }
 
     async fn mempool_transactions(&self) -> Result<Vec<UnminedTx>, BackendError> {
@@ -323,6 +332,23 @@ impl StateBackend for RemoteBackend {
             }
         })
     }
+}
+
+async fn fetch_raw_transaction(
+    backend: &RemoteBackend,
+    hash: transaction::Hash,
+    budget: &FetchBudget,
+) -> Result<Option<RawMinedTransaction>, BackendError> {
+    let fetch_permit = budget.acquire().await?;
+    let Some(fetched) = backend.fetch_transaction(hash).await? else {
+        return Ok(None);
+    };
+    let Some(height) = fetched.height() else {
+        return Ok(None);
+    };
+    let block_hash = fetched.block_hash();
+    let data = fetched.verify_raw(&backend.decode_slots, Some(fetch_permit)).await?;
+    Ok(Some(RawMinedTransaction { data, height, block_hash }))
 }
 
 fn require_address_index<'a>(

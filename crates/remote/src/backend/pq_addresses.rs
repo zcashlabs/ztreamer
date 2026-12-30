@@ -3,15 +3,22 @@
 //! An indexed Zakura node serves PQ transparent coins as canonical `tu` addresses with an empty
 //! `script` field in `getaddressutxos`.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use crate::{RpcError, ZakuraClient};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use zakura_chain::{amount::Amount, parameters::Network, transparent};
 use zakura_rpc::{
     client::{GetAddressBalanceRequest, GetAddressTxIdsRequest, Utxo},
     methods::{GetAddressUtxosRequest, UtxoAddress},
 };
-use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, BackendError, PqLock, TransparentAddress};
+use ztreamer_backend::{
+    AddressUtxo, AddressUtxoFilter, AddressUtxoOutput, BackendError, PqLock, TransparentAddress,
+};
 
 /// Public zero-commitment Bonsai lock used to probe whether the node's address index accepts PQ
 /// transparent addresses.
@@ -92,4 +99,140 @@ pub(crate) fn indexed_coin(
         outpoint: transparent::OutPoint { hash, index: index.index() },
         height,
     })
+}
+
+/// Streaming [`DeserializeSeed`] for `getaddressutxos` that applies [`AddressUtxoFilter`] as each
+/// element is parsed, avoiding materializing a full `Vec<Utxo>` or over-budget `Vec<AddressUtxo>`.
+#[derive(Clone)]
+pub(crate) struct FilteredUtxosSeed<'a> {
+    network: &'a Network,
+    requested: &'a HashSet<TransparentAddress>,
+    filter: AddressUtxoFilter,
+    abort_error: Arc<Mutex<Option<BackendError>>>,
+}
+
+impl<'a> FilteredUtxosSeed<'a> {
+    pub(crate) fn new(
+        network: &'a Network,
+        requested: &'a HashSet<TransparentAddress>,
+        filter: AddressUtxoFilter,
+    ) -> Self {
+        Self { network, requested, filter, abort_error: Arc::new(Mutex::new(None)) }
+    }
+
+    pub(crate) fn take_abort_error(&self) -> Option<BackendError> {
+        self.abort_error.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn record_abort(&self, error: BackendError) {
+        *self.abort_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    fn clear_abort(&self) {
+        *self.abort_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for FilteredUtxosSeed<'_> {
+    type Value = Vec<AddressUtxo>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.clear_abort();
+        deserializer.deserialize_any(FilteredUtxosVisitor { seed: self })
+    }
+}
+
+struct FilteredUtxosVisitor<'a> {
+    seed: FilteredUtxosSeed<'a>,
+}
+
+impl<'de> Visitor<'de> for FilteredUtxosVisitor<'_> {
+    type Value = Vec<AddressUtxo>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a getaddressutxos array or object with a utxos array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.seed.deserialize_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut utxos = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "utxos" {
+                utxos = Some(map.next_value_seed(UtxoArraySeed { seed: self.seed.clone() })?);
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        utxos.ok_or_else(|| de::Error::missing_field("utxos"))
+    }
+}
+
+struct UtxoArraySeed<'a> {
+    seed: FilteredUtxosSeed<'a>,
+}
+
+impl<'de> DeserializeSeed<'de> for UtxoArraySeed<'_> {
+    type Value = Vec<AddressUtxo>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(UtxoArrayVisitor { seed: self.seed })
+    }
+}
+
+struct UtxoArrayVisitor<'a> {
+    seed: FilteredUtxosSeed<'a>,
+}
+
+impl<'de> Visitor<'de> for UtxoArrayVisitor<'_> {
+    type Value = Vec<AddressUtxo>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a sequence of UTXO entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.seed.deserialize_seq(seq)
+    }
+}
+
+impl FilteredUtxosSeed<'_> {
+    fn deserialize_seq<'de, A: SeqAccess<'de>>(
+        &self,
+        mut seq: A,
+    ) -> Result<Vec<AddressUtxo>, A::Error> {
+        let mut kept = Vec::new();
+        let mut total_bytes = 0usize;
+        while let Some(utxo) = {
+            if self.filter.max_entries.is_some_and(|limit| kept.len() >= limit) {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(kept);
+            }
+            seq.next_element::<Utxo>()?
+        } {
+            if u64::from(utxo.height().0) < self.filter.start_height {
+                continue;
+            }
+            let coin = match indexed_coin(&utxo, self.network, self.requested) {
+                Ok(coin) => coin,
+                Err(error) => {
+                    let message = error.to_string();
+                    self.record_abort(error);
+                    return Err(de::Error::custom(message));
+                }
+            };
+            total_bytes = total_bytes.saturating_add(coin.estimated_encoded_bytes());
+            if let Some(limit) = self.filter.max_bytes
+                && total_bytes > limit
+            {
+                let message = format!("UTXO response exceeds {limit} bytes");
+                self.record_abort(BackendError::ResourceExhausted(message.clone()));
+                return Err(de::Error::custom(message));
+            }
+            kept.push(coin);
+        }
+        Ok(kept)
+    }
 }

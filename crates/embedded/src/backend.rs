@@ -11,10 +11,10 @@ use zakura_chain::{
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, Transaction, UnminedTx, zip317},
 };
-use zakura_state::{OutputLocation, ReadRequest, ReadResponse, ReadStateService};
+use zakura_state::{AddressUtxos, PqKeyUtxos, ReadRequest, ReadResponse, ReadStateService};
 use ztreamer_backend::{
-    AddressUtxo, BackendError, BlockHandle, MinedTransaction, StandardFee, StateBackend,
-    Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, AddressUtxoFilter, BackendError, BlockHandle, MinedTransaction, StandardFee,
+    StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
 };
 
 use crate::{NodeClient, pq, submission::submission};
@@ -119,21 +119,16 @@ fn parse_pq_balance(response: ReadResponse) -> Result<Amount<NonNegative>, Backe
     }
 }
 
-fn parse_legacy_utxos(
-    response: ReadResponse,
-) -> Result<Vec<(OutputLocation, AddressUtxo)>, BackendError> {
+fn parse_legacy_utxos(response: ReadResponse) -> Result<AddressUtxos, BackendError> {
     match response {
-        ReadResponse::AddressUtxos(utxos) => Ok(pq::legacy_utxos_located(utxos)),
+        ReadResponse::AddressUtxos(utxos) => Ok(utxos),
         _ => Err(unexpected("address UTXO")),
     }
 }
 
-fn parse_pq_utxos(
-    network: &Network,
-    response: ReadResponse,
-) -> Result<Vec<(OutputLocation, AddressUtxo)>, BackendError> {
+fn parse_pq_utxos(response: ReadResponse) -> Result<PqKeyUtxos, BackendError> {
     match response {
-        ReadResponse::PqKeyUtxos(utxos) => Ok(pq::pq_utxos_located(network, utxos)),
+        ReadResponse::PqKeyUtxos(utxos) => Ok(utxos),
         _ => Err(unexpected("PQ key UTXO")),
     }
 }
@@ -344,21 +339,32 @@ impl StateBackend for InProcessBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError> {
+        self.address_utxos_filtered(addresses, AddressUtxoFilter::default()).await
+    }
+
+    async fn address_utxos_filtered(
+        &self,
+        addresses: HashSet<TransparentAddress>,
+        filter: AddressUtxoFilter,
+    ) -> Result<Vec<AddressUtxo>, BackendError> {
         let (legacy, pq_keys) = pq::partition_addresses(addresses, self.supports_pq_transparent())?;
         match (legacy.is_empty(), pq_keys.is_empty()) {
             (_, true) => {
-                Ok(parse_legacy_utxos(self.read(ReadRequest::UtxosByAddresses(legacy)).await?)?
-                    .into_iter()
-                    .map(|(_, utxo)| utxo)
-                    .collect())
+                let utxos =
+                    parse_legacy_utxos(self.read(ReadRequest::UtxosByAddresses(legacy)).await?)?;
+                pq::collect_filtered_utxos(
+                    pq::legacy_utxos_iter(&utxos, filter.start_height),
+                    filter,
+                )
             }
-            (true, false) => Ok(parse_pq_utxos(
-                &self.network(),
-                self.read(ReadRequest::UtxosByPqKeys(pq_keys)).await?,
-            )?
-            .into_iter()
-            .map(|(_, utxo)| utxo)
-            .collect()),
+            (true, false) => {
+                let network = self.network();
+                let utxos = parse_pq_utxos(self.read(ReadRequest::UtxosByPqKeys(pq_keys)).await?)?;
+                pq::collect_filtered_utxos(
+                    pq::pq_utxos_iter(&network, &utxos, filter.start_height),
+                    filter,
+                )
+            }
             (false, false) => {
                 let (legacy, pq_utxos) = self
                     .read_pair_at_one_tip(
@@ -367,8 +373,13 @@ impl StateBackend for InProcessBackend {
                     )
                     .await?;
                 let legacy = parse_legacy_utxos(legacy)?;
-                let pq_utxos = parse_pq_utxos(&self.network(), pq_utxos)?;
-                Ok(pq::merge_utxos(legacy, pq_utxos))
+                let pq_utxos = parse_pq_utxos(pq_utxos)?;
+                let network = self.network();
+                pq::merge_filtered_utxos(
+                    pq::legacy_utxos_iter(&legacy, filter.start_height),
+                    pq::pq_utxos_iter(&network, &pq_utxos, filter.start_height),
+                    filter,
+                )
             }
         }
     }

@@ -20,7 +20,7 @@ use zakura_chain::{
 pub use zakura_node_services::block_memory::{BlockHandle, TransactionHandle};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::PoolRoots};
 
-use crate::{AddressUtxo, BackendError, Submission, TransparentAddress};
+use crate::{AddressUtxo, AddressUtxoFilter, BackendError, Submission, TransparentAddress};
 
 /// Chain state and node access for the service, behind one interface.
 ///
@@ -73,6 +73,18 @@ pub trait StateBackend: Send + Sync + 'static {
                 Ok(RawMinedTransaction { data, height: mined.height, block_hash: None })
             })
             .transpose()
+    }
+
+    /// A consensus-serialized mined transaction fetched on behalf of an address-history stream.
+    ///
+    /// Backends that maintain bounded remote transaction fetch budgets should isolate history
+    /// fetches from caller-selected point lookups ([`Self::raw_transaction`]) so a burst of
+    /// point-lookup misses cannot starve active history streams.
+    async fn history_raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        self.raw_transaction(hash).await
     }
 
     /// The commitment trees at the block with this hash.
@@ -160,6 +172,38 @@ pub trait StateBackend: Send + Sync + 'static {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError>;
+
+    /// Unspent outputs of `addresses`, in chain order, filtered and bounded by `filter`.
+    ///
+    /// Implementations should enforce `filter.start_height`, `filter.max_entries`, and
+    /// `filter.max_bytes` while reading or deserializing so filtered-out or over-budget outputs
+    /// are never materialized in full.
+    async fn address_utxos_filtered(
+        &self,
+        addresses: HashSet<TransparentAddress>,
+        filter: AddressUtxoFilter,
+    ) -> Result<Vec<AddressUtxo>, BackendError> {
+        let mut kept = Vec::new();
+        let mut total_bytes = 0usize;
+        for utxo in self.address_utxos(addresses).await? {
+            if u64::from(utxo.height.0) < filter.start_height {
+                continue;
+            }
+            if filter.max_entries.is_some_and(|limit| kept.len() >= limit) {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(utxo.estimated_encoded_bytes());
+            if let Some(limit) = filter.max_bytes
+                && total_bytes > limit
+            {
+                return Err(BackendError::ResourceExhausted(format!(
+                    "UTXO response exceeds {limit} bytes"
+                )));
+            }
+            kept.push(utxo);
+        }
+        Ok(kept)
+    }
 
     /// Every transaction in the node's mempool.
     async fn mempool_transactions(&self) -> Result<Vec<UnminedTx>, BackendError>;

@@ -778,3 +778,244 @@ async fn unrecognized_format_0_scheme_returns_unimplemented_without_rpc() {
     ));
     assert_eq!(mock.seen().len(), after_connect);
 }
+
+#[tokio::test]
+async fn raw_transaction_fetch_budget_bounds_node_fetches_and_rejects_excess_waiters() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let block = block_1();
+    let tx = block.transactions[0].clone();
+    let txid = tx.hash();
+    let block_hash = block.hash();
+    let payload = transaction_object(&tx, Some(block::Height(1)), Some(block_hash));
+    let expected_bytes = tx.zcash_serialize_to_vec().unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+    let tx_fetches = Arc::new(AtomicUsize::new(0));
+    let tx_fetches_clone = Arc::clone(&tx_fetches);
+    let mock = mainnet(1, move |method, _| match method {
+        "getrawtransaction" => {
+            let n = tx_fetches_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                entered_clone.notify_one();
+                Reply::Delay(
+                    std::time::Duration::from_millis(250),
+                    Box::new(Reply::Result(payload.clone())),
+                )
+            } else {
+                Reply::Result(payload.clone())
+            }
+        }
+        _ => Reply::Close,
+    })
+    .await;
+
+    // 1 active fetch slot, 1 queued waiter slot, separate from the 64-slot decode pool.
+    let backend = Arc::new(backend(&mock).await.with_tx_fetch_budget(1, 1));
+
+    // Call 1 takes the single active fetch slot and pauses in the node RPC.
+    let first = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(txid).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await.unwrap();
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 1);
+    // Decode semaphore is completely separate and untouched while fetching.
+    assert_eq!(
+        backend.decode_slots.available_permits(),
+        super::node_bytes::DEFAULT_MAX_CONCURRENT_DECODES
+    );
+
+    // Call 2 takes the single waiter slot and must NOT issue a node RPC while waiting.
+    let second = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(txid).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 1, "queued waiter must wait before calling node");
+
+    // Call 3 exceeds active + waiter slots and fails immediately with Unavailable without RPC.
+    let err = backend.raw_transaction(txid).await.unwrap_err();
+    assert!(matches!(err, BackendError::Unavailable(_)), "expected Unavailable, got {err:?}");
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 1, "rejected caller must not call node");
+
+    // Once Call 1 completes fetch + decode, Call 2 acquires the slot and succeeds too.
+    let first_tx = first.await.unwrap().unwrap().unwrap();
+    let second_tx = second.await.unwrap().unwrap().unwrap();
+    assert_eq!(first_tx.data, expected_bytes);
+    assert_eq!(second_tx.data, expected_bytes);
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn address_utxos_filtered_streams_without_materializing_skipped_or_over_budget_entries() {
+    use ztreamer_backend::AddressUtxoFilter;
+
+    let txid = transaction::Hash([0x22; 32]);
+    let utxo_json = |height: u32, idx: u32, value: u64| {
+        json!({
+            "address": ADDRESS,
+            "txid": txid.to_string(),
+            "outputIndex": idx,
+            "script": "51",
+            "satoshis": value,
+            "height": height,
+        })
+    };
+    let malformed_tail = json!({"not_a_utxo": true});
+
+    // Response contains:
+    // - height 5 (below start_height=10, skipped before validation)
+    // - height 10 (kept)
+    // - height 20 (kept if max_entries >= 2, skipped with IgnoredAny if max_entries == 1)
+    // - malformed_tail (proves max_entries == 1 skips without deserializing trailing entries and
+    //   max_bytes aborts deserialization early before reaching it)
+    let array_body =
+        json!(
+            [utxo_json(5, 0, 100), utxo_json(10, 1, 200), utxo_json(20, 2, 300), malformed_tail,]
+        );
+    let object_body = json!({
+        "utxos": [
+            utxo_json(5, 0, 100),
+            utxo_json(10, 1, 200),
+            malformed_tail,
+        ],
+        "hash": block_1().hash().to_string(),
+        "height": 20,
+    });
+
+    for (shape, body) in [("array", array_body.clone()), ("object", object_body)] {
+        let mock = mainnet(20, move |method, _| match method {
+            "getaddressutxos" => Reply::Result(body.clone()),
+            _ => Reply::Close,
+        })
+        .await;
+        let backend = backend(&mock).await;
+        let addresses = HashSet::from([address()]);
+
+        // start_height=10 + max_entries=1 returns only height 10 and ignores malformed_tail.
+        let one = backend
+            .address_utxos_filtered(
+                addresses.clone(),
+                AddressUtxoFilter { start_height: 10, max_entries: Some(1), max_bytes: None },
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1, "{shape}");
+        assert_eq!(one[0].height, block::Height(10), "{shape}");
+
+        // Tight max_bytes aborts with ResourceExhausted on the first kept entry before reaching
+        // malformed_tail.
+        let err = backend
+            .address_utxos_filtered(
+                addresses,
+                AddressUtxoFilter { start_height: 10, max_entries: None, max_bytes: Some(10) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BackendError::ResourceExhausted(_)),
+            "{shape}: expected ResourceExhausted, got {err:?}"
+        );
+    }
+
+    // With max_bytes equal to one UTXO's estimated size, the second entry aborts early with
+    // ResourceExhausted before malformed_tail is ever parsed.
+    let mock = mainnet(20, move |method, _| match method {
+        "getaddressutxos" => Reply::Result(array_body.clone()),
+        _ => Reply::Close,
+    })
+    .await;
+    let backend = backend(&mock).await;
+    let addresses = HashSet::from([address()]);
+    let one = backend
+        .address_utxos_filtered(
+            addresses.clone(),
+            AddressUtxoFilter { start_height: 10, max_entries: Some(1), max_bytes: None },
+        )
+        .await
+        .unwrap();
+    let one_bytes = one[0].estimated_encoded_bytes();
+    let err = backend
+        .address_utxos_filtered(
+            addresses,
+            AddressUtxoFilter { start_height: 10, max_entries: None, max_bytes: Some(one_bytes) },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BackendError::ResourceExhausted(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn point_lookup_fetch_budget_saturation_does_not_starve_history_raw_transaction() {
+    use tokio::sync::Notify;
+
+    let block = block_1();
+    let tx = block.transactions[0].clone();
+    let txid = tx.hash();
+    let point_txid_1 = transaction::Hash([0xaa; 32]);
+    let point_txid_2 = transaction::Hash([0xbb; 32]);
+    let point_txid_3 = transaction::Hash([0xcc; 32]);
+    let block_hash = block.hash();
+    let payload = transaction_object(&tx, Some(block::Height(1)), Some(block_hash));
+    let expected_bytes = tx.zcash_serialize_to_vec().unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+    let history_id = txid.to_string();
+    let slow_id = point_txid_1.to_string();
+    let mock = mainnet(1, move |method, params| match method {
+        "getrawtransaction" if params[0] == slow_id => {
+            entered_clone.notify_one();
+            Reply::Delay(
+                std::time::Duration::from_millis(300),
+                Box::new(Reply::Error {
+                    code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                    message: "not found",
+                }),
+            )
+        }
+        "getrawtransaction" if params[0] == history_id => Reply::Result(payload.clone()),
+        "getrawtransaction" => {
+            Reply::Error { code: RpcCode::INVALID_ADDRESS_OR_KEY, message: "not found" }
+        }
+        _ => Reply::Close,
+    })
+    .await;
+
+    let backend = Arc::new(
+        backend(&mock).await.with_tx_fetch_budget(1, 1).with_history_tx_fetch_budget(1, 1),
+    );
+
+    // Saturate point-lookup active slot + waiter slot.
+    let first = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(point_txid_1).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await.unwrap();
+    let second = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(point_txid_2).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // A third point lookup fails immediately with Unavailable.
+    let point_err = backend.raw_transaction(point_txid_3).await.unwrap_err();
+    assert!(matches!(point_err, BackendError::Unavailable(_)), "{point_err:?}");
+
+    // Meanwhile, history_raw_transaction succeeds immediately via its dedicated budget.
+    let history_tx = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        backend.history_raw_transaction(txid),
+    )
+    .await
+    .expect("saturated point-lookup budget must not block history_raw_transaction")
+    .unwrap()
+    .unwrap();
+    assert_eq!(history_tx.data, expected_bytes);
+
+    assert!(first.await.unwrap().unwrap().is_none());
+    assert!(second.await.unwrap().unwrap().is_none());
+}
