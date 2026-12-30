@@ -1290,3 +1290,136 @@ async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_bu
             <= prost::Message::encoded_len(&super::utxo_reply(pq_utxo).unwrap())
     );
 }
+
+#[tokio::test]
+async fn remote_point_lookup_flood_does_not_starve_pq_history() {
+    use serde_json::json;
+    use tokio::sync::Notify;
+    use zakura_rpc::client::{GetBlockchainInfoResponse, TransactionObject};
+    use ztreamer_remote::{
+        RemoteBackend, RpcClient, RpcCode, ZakuraClient,
+        test_utils::{MockNode, Reply},
+    };
+
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    let history_tx = block.transactions[0].clone();
+    let history_id = history_tx.hash().to_string();
+    let slow_point_hash = transaction::Hash([0xaa; 32]);
+    let slow_point_id = slow_point_hash.to_string();
+    let queued_point_hash = transaction::Hash([0xbb; 32]);
+    let excess_point_hash = transaction::Hash([0xcc; 32]);
+    let entered = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+
+    let mock = MockNode::start(move |_, request| {
+        let params = &request.body["params"];
+        let result = match request.body["method"].as_str().unwrap() {
+            "getblockchaininfo" => {
+                let mut info = json!(GetBlockchainInfoResponse::default());
+                info["blocks"] = json!(100);
+                info["bestblockhash"] = json!(block::Hash([100; 32]).to_string());
+                info
+            }
+            "getblockcount" => json!(100),
+            "getblockhash" if params[0] == 0 => json!(Network::Mainnet.genesis_hash().to_string()),
+            "getblockhash" => {
+                json!(block::Hash([params[0].as_u64().unwrap() as u8; 32]).to_string())
+            }
+            "getaddressbalance" => json!({"balance": 0, "received": 0}),
+            "getaddresstxids" if params[0]["start"] == 99 => json!([history_id]),
+            "getaddresstxids" | "getaddressutxos" => json!([]),
+            "getrawtransaction" if params[0] == slow_point_id => {
+                entered_clone.notify_one();
+                return Reply::Delay(
+                    Duration::from_millis(300),
+                    Box::new(Reply::Error {
+                        code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                        message: "not found",
+                    }),
+                );
+            }
+            "getrawtransaction" if params[0] == history_id => {
+                json!(TransactionObject::from_transaction(
+                    &history_tx,
+                    Some(block::Height(99)),
+                    Some(1),
+                    &Network::Mainnet,
+                    None,
+                    Some(block::Hash([99; 32])),
+                    Some(true),
+                    history_tx.hash(),
+                ))
+            }
+            "getrawtransaction" => {
+                return Reply::Error {
+                    code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                    message: "not found",
+                };
+            }
+            _ => return Reply::Close,
+        };
+        Reply::Result(result)
+    })
+    .await;
+
+    let node = ZakuraClient::new(RpcClient::new(mock.config()).unwrap());
+    let backend = RemoteBackend::connect(node, Network::Mainnet)
+        .await
+        .unwrap()
+        .with_tx_fetch_budget(1, 1)
+        .with_history_tx_fetch_budget(1, 1);
+    let ctx = crate::test_utils::EphemeralService::with_backend(&[], None, backend).await;
+    let service = ctx.service;
+
+    // Saturate the point-lookup GetTransaction fetch budget (1 active + 1 waiter).
+    let slow_lookup = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .transaction(proto::TxFilter {
+                    hash: slow_point_hash.0.to_vec(),
+                    ..Default::default()
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+    let queued_lookup = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .transaction(proto::TxFilter {
+                    hash: queued_point_hash.0.to_vec(),
+                    ..Default::default()
+                })
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Excess point lookup fails immediately with Unavailable.
+    let err = service
+        .transaction(proto::TxFilter { hash: excess_point_hash.0.to_vec(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+
+    // Concurrent PQ history stream still fetches and yields its transaction without waiting.
+    let mut rows = tokio::time::timeout(
+        Duration::from_millis(200),
+        service.taddress_transactions(pq_request(99, Some(100))),
+    )
+    .await
+    .expect("point-lookup saturation must not block PQ history open")
+    .unwrap();
+    let row = tokio::time::timeout(Duration::from_millis(200), rows.next())
+        .await
+        .expect("point-lookup saturation must not block PQ history transaction fetch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.height, 99);
+    assert!(rows.next().await.is_none());
+
+    let _ = slow_lookup.await.unwrap();
+    let _ = queued_lookup.await.unwrap();
+}

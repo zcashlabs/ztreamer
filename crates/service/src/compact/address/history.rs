@@ -63,7 +63,7 @@ impl History {
         let heights = self.heights.clone();
         self.read(|| async {
             let tx = backend
-                .raw_transaction(id)
+                .history_raw_transaction(id)
                 .await?
                 .ok_or_else(|| BackendError::Unavailable("missing mined PQ transaction".into()))?;
             if tx.height.0 == 0 || !heights.contains(&tx.height) || tx.data.is_empty() {

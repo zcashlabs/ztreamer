@@ -75,6 +75,18 @@ pub trait StateBackend: Send + Sync + 'static {
             .transpose()
     }
 
+    /// A consensus-serialized mined transaction fetched on behalf of an address-history stream.
+    ///
+    /// Backends that maintain bounded remote transaction fetch budgets should isolate history
+    /// fetches from caller-selected point lookups ([`Self::raw_transaction`]) so a burst of
+    /// point-lookup misses cannot starve active history streams.
+    async fn history_raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        self.raw_transaction(hash).await
+    }
+
     /// The commitment trees at the block with this hash.
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError>;
 

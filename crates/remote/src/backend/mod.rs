@@ -72,8 +72,12 @@ pub struct RemoteBackend {
     mempool: Mutex<HashMap<transaction::Hash, UnminedTx>>,
     /// Bounds concurrent blocking decode tasks even when callers cancel awaiting RPC futures.
     decode_slots: Arc<Semaphore>,
-    /// Separate fetch budget acquired before `getrawtransaction` and held through decode.
+    /// Separate fetch budget acquired before point-lookup `getrawtransaction` and held through
+    /// decode.
     tx_fetch_budget: FetchBudget,
+    /// Dedicated fetch budget for address-history `getrawtransaction` calls, isolated from
+    /// point lookups so caller-selected misses cannot starve history streams.
+    history_tx_fetch_budget: FetchBudget,
 }
 
 impl std::fmt::Debug for RemoteBackend {
@@ -109,12 +113,21 @@ impl RemoteBackend {
             mempool: Mutex::default(),
             decode_slots: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DECODES)),
             tx_fetch_budget: FetchBudget::default_tx(),
+            history_tx_fetch_budget: FetchBudget::default_history_tx(),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_tx_fetch_budget(mut self, active: usize, max_waiters: usize) -> Self {
+    /// Overrides the point-lookup transaction fetch budget (active slots and queued waiters).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_tx_fetch_budget(mut self, active: usize, max_waiters: usize) -> Self {
         self.tx_fetch_budget = FetchBudget::new(active, max_waiters);
+        self
+    }
+
+    /// Overrides the address-history transaction fetch budget (active slots and queued waiters).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_history_tx_fetch_budget(mut self, active: usize, max_waiters: usize) -> Self {
+        self.history_tx_fetch_budget = FetchBudget::new(active, max_waiters);
         self
     }
 

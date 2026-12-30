@@ -28,6 +28,7 @@ use ztreamer_backend::{
 use super::{
     RemoteBackend,
     error::NodeCallError,
+    node_bytes::FetchBudget,
     pq_addresses,
     rpc_tree::RpcTree,
     shielded_pool::{IronwoodPool, OrchardPool, SaplingPool},
@@ -119,16 +120,14 @@ impl StateBackend for RemoteBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<RawMinedTransaction>, BackendError> {
-        let fetch_permit = self.tx_fetch_budget.acquire().await?;
-        let Some(fetched) = self.fetch_transaction(hash).await? else {
-            return Ok(None);
-        };
-        let Some(height) = fetched.height() else {
-            return Ok(None);
-        };
-        let block_hash = fetched.block_hash();
-        let data = fetched.verify_raw(&self.decode_slots, Some(fetch_permit)).await?;
-        Ok(Some(RawMinedTransaction { data, height, block_hash }))
+        fetch_raw_transaction(self, hash, &self.tx_fetch_budget).await
+    }
+
+    async fn history_raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        fetch_raw_transaction(self, hash, &self.history_tx_fetch_budget).await
     }
 
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
@@ -333,6 +332,23 @@ impl StateBackend for RemoteBackend {
             }
         })
     }
+}
+
+async fn fetch_raw_transaction(
+    backend: &RemoteBackend,
+    hash: transaction::Hash,
+    budget: &FetchBudget,
+) -> Result<Option<RawMinedTransaction>, BackendError> {
+    let fetch_permit = budget.acquire().await?;
+    let Some(fetched) = backend.fetch_transaction(hash).await? else {
+        return Ok(None);
+    };
+    let Some(height) = fetched.height() else {
+        return Ok(None);
+    };
+    let block_hash = fetched.block_hash();
+    let data = fetched.verify_raw(&backend.decode_slots, Some(fetch_permit)).await?;
+    Ok(Some(RawMinedTransaction { data, height, block_hash }))
 }
 
 fn require_address_index<'a>(

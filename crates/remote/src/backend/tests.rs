@@ -947,3 +947,75 @@ async fn address_utxos_filtered_streams_without_materializing_skipped_or_over_bu
         .unwrap_err();
     assert!(matches!(err, BackendError::ResourceExhausted(_)), "{err:?}");
 }
+
+#[tokio::test]
+async fn point_lookup_fetch_budget_saturation_does_not_starve_history_raw_transaction() {
+    use tokio::sync::Notify;
+
+    let block = block_1();
+    let tx = block.transactions[0].clone();
+    let txid = tx.hash();
+    let point_txid_1 = transaction::Hash([0xaa; 32]);
+    let point_txid_2 = transaction::Hash([0xbb; 32]);
+    let point_txid_3 = transaction::Hash([0xcc; 32]);
+    let block_hash = block.hash();
+    let payload = transaction_object(&tx, Some(block::Height(1)), Some(block_hash));
+    let expected_bytes = tx.zcash_serialize_to_vec().unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+    let history_id = txid.to_string();
+    let slow_id = point_txid_1.to_string();
+    let mock = mainnet(1, move |method, params| match method {
+        "getrawtransaction" if params[0] == slow_id => {
+            entered_clone.notify_one();
+            Reply::Delay(
+                std::time::Duration::from_millis(300),
+                Box::new(Reply::Error {
+                    code: RpcCode::INVALID_ADDRESS_OR_KEY,
+                    message: "not found",
+                }),
+            )
+        }
+        "getrawtransaction" if params[0] == history_id => Reply::Result(payload.clone()),
+        "getrawtransaction" => {
+            Reply::Error { code: RpcCode::INVALID_ADDRESS_OR_KEY, message: "not found" }
+        }
+        _ => Reply::Close,
+    })
+    .await;
+
+    let backend = Arc::new(
+        backend(&mock).await.with_tx_fetch_budget(1, 1).with_history_tx_fetch_budget(1, 1),
+    );
+
+    // Saturate point-lookup active slot + waiter slot.
+    let first = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(point_txid_1).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await.unwrap();
+    let second = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(point_txid_2).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // A third point lookup fails immediately with Unavailable.
+    let point_err = backend.raw_transaction(point_txid_3).await.unwrap_err();
+    assert!(matches!(point_err, BackendError::Unavailable(_)), "{point_err:?}");
+
+    // Meanwhile, history_raw_transaction succeeds immediately via its dedicated budget.
+    let history_tx = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        backend.history_raw_transaction(txid),
+    )
+    .await
+    .expect("saturated point-lookup budget must not block history_raw_transaction")
+    .unwrap()
+    .unwrap();
+    assert_eq!(history_tx.data, expected_bytes);
+
+    assert!(first.await.unwrap().unwrap().is_none());
+    assert!(second.await.unwrap().unwrap().is_none());
+}

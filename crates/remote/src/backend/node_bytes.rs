@@ -18,13 +18,24 @@ use crate::methods::decode_hex;
 /// keeps blocking decode concurrency bounded even when callers cancel awaiting RPC futures.
 pub(crate) const DEFAULT_MAX_CONCURRENT_DECODES: usize = 64;
 
-/// Maximum concurrent remote `getrawtransaction` fetches + decodes (up to 4 MiB hex each).
+/// Maximum concurrent remote `getrawtransaction` fetches + decodes for point lookups (up to
+/// 4 MiB hex each).
 pub(crate) const DEFAULT_MAX_CONCURRENT_TX_FETCHES: usize = 32;
 
-/// Maximum queued waiters behind active transaction fetch slots before rejecting with
-/// [`BackendError::Unavailable`]. Waiters hold zero fetched bytes because they wait before
+/// Maximum queued waiters behind active point-lookup transaction fetch slots before rejecting
+/// with [`BackendError::Unavailable`]. Waiters hold zero fetched bytes because they wait before
 /// calling the node.
 pub(crate) const DEFAULT_MAX_TX_FETCH_WAITERS: usize = 32;
+
+/// Maximum concurrent remote `getrawtransaction` fetches + decodes reserved for address-history
+/// streams. Kept separate from [`DEFAULT_MAX_CONCURRENT_TX_FETCHES`] (and `32 + 16 = 48` stays
+/// below [`DEFAULT_MAX_CONCURRENT_DECODES`]) so caller-selected point lookups cannot starve
+/// active history streams.
+pub(crate) const DEFAULT_MAX_CONCURRENT_HISTORY_TX_FETCHES: usize = 16;
+
+/// Maximum queued waiters behind active history transaction fetch slots before rejecting with
+/// [`BackendError::Unavailable`].
+pub(crate) const DEFAULT_MAX_HISTORY_TX_FETCH_WAITERS: usize = 16;
 
 /// Separate bounded admission budget for remote transaction fetches, acquired before the node
 /// request and held through blocking decode.
@@ -47,6 +58,10 @@ impl FetchBudget {
 
     pub(crate) fn default_tx() -> Self {
         Self::new(DEFAULT_MAX_CONCURRENT_TX_FETCHES, DEFAULT_MAX_TX_FETCH_WAITERS)
+    }
+
+    pub(crate) fn default_history_tx() -> Self {
+        Self::new(DEFAULT_MAX_CONCURRENT_HISTORY_TX_FETCHES, DEFAULT_MAX_HISTORY_TX_FETCH_WAITERS)
     }
 
     /// Acquires one fetch slot, bounding queued waiters to `waiters` and failing immediately with

@@ -36,6 +36,7 @@ pub(crate) struct TransactionCache {
     max_bytes: usize,
     entries: Mutex<TxLru>,
     flights: SingleFlight<TxFlightKey, TxFlightValue>,
+    history_flights: SingleFlight<TxFlightKey, TxFlightValue>,
     metrics: CacheMetrics,
 }
 
@@ -47,6 +48,7 @@ impl TransactionCache {
             max_bytes,
             entries: Mutex::new(TxLru { map: LruCache::unbounded(), bytes: 0 }),
             flights: SingleFlight::default(),
+            history_flights: SingleFlight::default(),
             metrics: CacheMetrics::new("tx"),
         }
     }
@@ -86,6 +88,52 @@ impl TransactionCache {
         V: Fn(u32, block::Hash) -> VFut,
         VFut: Future<Output = BlockCheck>,
     {
+        self.get_or_fetch_with_flights(&self.flights, hash, current_snapshot, fetch, verify_block)
+            .await
+    }
+
+    /// Like [`Self::get_or_fetch`], sharing the finalized LRU entries for cache hits while using
+    /// a dedicated [`SingleFlight`] table for address-history misses so point-lookup floods cannot
+    /// starve history streams.
+    pub(crate) async fn get_or_fetch_history<S, F, Fut, V, VFut>(
+        &self,
+        hash: transaction::Hash,
+        current_snapshot: S,
+        fetch: F,
+        verify_block: V,
+    ) -> Result<Option<proto::RawTransaction>, Status>
+    where
+        S: Fn() -> ServingSnapshot,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
+        V: Fn(u32, block::Hash) -> VFut,
+        VFut: Future<Output = BlockCheck>,
+    {
+        self.get_or_fetch_with_flights(
+            &self.history_flights,
+            hash,
+            current_snapshot,
+            fetch,
+            verify_block,
+        )
+        .await
+    }
+
+    async fn get_or_fetch_with_flights<S, F, Fut, V, VFut>(
+        &self,
+        flights: &SingleFlight<TxFlightKey, TxFlightValue>,
+        hash: transaction::Hash,
+        current_snapshot: S,
+        fetch: F,
+        verify_block: V,
+    ) -> Result<Option<proto::RawTransaction>, Status>
+    where
+        S: Fn() -> ServingSnapshot,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Option<RawMinedTransaction>, Status>>,
+        V: Fn(u32, block::Hash) -> VFut,
+        VFut: Future<Output = BlockCheck>,
+    {
         let mut retried = false;
         loop {
             let snapshot = current_snapshot();
@@ -103,8 +151,7 @@ impl TransactionCache {
                 self.metrics.miss();
             }
             let flight_key = TxFlightKey::new(hash, &snapshot);
-            let outcome = self
-                .flights
+            let outcome = flights
                 .run(flight_key, || {
                     self.fetch_and_maybe_cache(
                         hash,

@@ -75,7 +75,7 @@ impl CompactService {
                 let Some(hash) = ids.next() else {
                     return Ok(None);
                 };
-                match service.mined_transaction(hash).await? {
+                match service.mined_history_transaction(hash).await? {
                     Some(transaction) => Ok(Some((transaction, (service, ids)))),
                     None => Err(Status::unavailable(
                         "Zakura address index referenced a missing transaction",

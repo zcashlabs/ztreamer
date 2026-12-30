@@ -336,6 +336,20 @@ impl CompactService {
             .await
     }
 
+    async fn mined_history_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<proto::RawTransaction>, Status> {
+        self.tx_cache
+            .get_or_fetch_history(
+                hash,
+                || self.snapshot(),
+                || async { self.backend.history_raw_transaction(hash).await.map_err(Status::from) },
+                |height, block_hash| self.check_canonical_block(height, block_hash),
+            )
+            .await
+    }
+
     async fn check_canonical_block(&self, height: u32, block_hash: block::Hash) -> BlockCheck {
         let index = Arc::clone(&self.index);
         let span = Span::current();
