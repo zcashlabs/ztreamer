@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashSet,
-    net::IpAddr,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -270,13 +269,12 @@ struct PeerFields {
     /// The first 8 bytes of the digest of the peer id, as hex.
     peer_id: String,
     conn_id: ZakuraConnId,
-    address: Option<IpAddr>,
 }
 
 impl PeerFields {
     fn new(peer: &Peer) -> Self {
         let peer_id = peer.id.digest()[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-        Self { peer_id, conn_id: peer.conn_id, address: peer.remote_ip }
+        Self { peer_id, conn_id: peer.conn_id }
     }
 
     /// The root span of one request of the peer, with a payload of `payload_bytes`.
@@ -293,7 +291,6 @@ impl PeerFields {
             rpc.method = method,
             peer.id = self.peer_id,
             conn_id = self.conn_id,
-            client.address = self.address.map(tracing::field::display),
             payload_bytes,
             rpc.grpc.status_code = Empty,
             otel.status_code = Empty,
@@ -428,11 +425,7 @@ mod tests {
                 let head = vec![record(0, block::Hash([1; 32]), block::Hash([0; 32]))];
                 ctx.follower.publish_head(IndexState::default(), head).unwrap();
                 let service = P2pCompactService::new(ctx.service);
-                let peer = PeerFields {
-                    peer_id: "0011223344556677".to_owned(),
-                    conn_id: 7,
-                    address: Some([10, 0, 0, 1].into()),
-                };
+                let peer = PeerFields { peer_id: "0011223344556677".to_owned(), conn_id: 7 };
                 let (send, _recv) = framed_channel(8);
                 let block = |height| proto::BlockId { height, hash: Vec::new() };
                 let range = proto::BlockRange {
@@ -457,7 +450,7 @@ mod tests {
         assert_eq!(range["rpc.system"], "zakura");
         assert_eq!(range["peer.id"], "0011223344556677");
         assert_eq!(range["conn_id"], 7);
-        assert_eq!(range["client.address"], "10.0.0.1");
+        assert!(range.get("client.address").is_none());
         assert_eq!(range["rpc.grpc.status_code"], 0);
         assert!(range.get("otel.status_code").is_none());
 
