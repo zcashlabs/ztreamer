@@ -18,7 +18,7 @@
       packages = eachSystem (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "ztreamerd";
-          version = "0.4.7";
+          version = "0.4.8-rc.1";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [

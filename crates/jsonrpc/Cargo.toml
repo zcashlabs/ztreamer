@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-jsonrpc"
-version = "0.4.7"
+version = "0.4.8-rc.1"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
