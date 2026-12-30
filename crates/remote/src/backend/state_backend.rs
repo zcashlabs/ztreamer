@@ -106,13 +106,14 @@ impl StateBackend for RemoteBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
+        let fetch_permit = self.tx_fetch_budget.acquire().await?;
         let Some(fetched) = self.fetch_transaction(hash).await? else {
             return Ok(None);
         };
         let Some(height) = fetched.height() else {
             return Ok(None);
         };
-        let transaction = Arc::new(fetched.decode(&self.decode_slots).await?);
+        let transaction = Arc::new(fetched.decode(&self.decode_slots, Some(fetch_permit)).await?);
         Ok(Some(MinedTransaction { transaction: transaction.into(), height }))
     }
 
@@ -120,6 +121,7 @@ impl StateBackend for RemoteBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        let fetch_permit = self.tx_fetch_budget.acquire().await?;
         let Some(fetched) = self.fetch_transaction(hash).await? else {
             return Ok(None);
         };
@@ -127,7 +129,7 @@ impl StateBackend for RemoteBackend {
             return Ok(None);
         };
         let block_hash = fetched.block_hash();
-        let data = fetched.verify_raw(&self.decode_slots).await?;
+        let data = fetched.verify_raw(&self.decode_slots, Some(fetch_permit)).await?;
         Ok(Some(RawMinedTransaction { data, height, block_hash }))
     }
 

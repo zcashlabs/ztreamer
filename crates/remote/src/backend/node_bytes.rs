@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use zakura_chain::{
     block::Block,
     serialization::{ZcashDeserialize, ZcashDeserializeInto as _},
@@ -17,6 +17,68 @@ use crate::methods::decode_hex;
 /// Acquiring a slot before [`tokio::task::spawn_blocking`] and moving the permit into the closure
 /// keeps blocking decode concurrency bounded even when callers cancel awaiting RPC futures.
 pub(crate) const DEFAULT_MAX_CONCURRENT_DECODES: usize = 64;
+
+/// Maximum concurrent remote `getrawtransaction` fetches + decodes (up to 4 MiB hex each).
+pub(crate) const DEFAULT_MAX_CONCURRENT_TX_FETCHES: usize = 32;
+
+/// Maximum queued waiters behind active transaction fetch slots before rejecting with
+/// [`BackendError::Unavailable`]. Waiters hold zero fetched bytes because they wait before
+/// calling the node.
+pub(crate) const DEFAULT_MAX_TX_FETCH_WAITERS: usize = 32;
+
+/// Separate bounded admission budget for remote transaction fetches, acquired before the node
+/// request and held through blocking decode.
+///
+/// Kept independent of `decode_slots` so callers cannot pull unbounded 4 MiB hex payloads into
+/// memory while waiting on the decode semaphore.
+#[derive(Clone, Debug)]
+pub(crate) struct FetchBudget {
+    slots: Arc<Semaphore>,
+    waiters: Arc<Semaphore>,
+}
+
+impl FetchBudget {
+    pub(crate) fn new(active: usize, max_waiters: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(active)),
+            waiters: Arc::new(Semaphore::new(max_waiters)),
+        }
+    }
+
+    pub(crate) fn default_tx() -> Self {
+        Self::new(DEFAULT_MAX_CONCURRENT_TX_FETCHES, DEFAULT_MAX_TX_FETCH_WAITERS)
+    }
+
+    /// Acquires one fetch slot, bounding queued waiters to `waiters` and failing immediately with
+    /// [`BackendError::Unavailable`] when the waiter queue is full.
+    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, BackendError> {
+        match Arc::clone(&self.slots).try_acquire_owned() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => {
+                return Err(BackendError::Unavailable(
+                    "remote transaction fetch pool is closed".into(),
+                ));
+            }
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let _waiter = match Arc::clone(&self.waiters).try_acquire_owned() {
+            Ok(waiter) => waiter,
+            Err(TryAcquireError::Closed) => {
+                return Err(BackendError::Unavailable(
+                    "remote transaction fetch pool is closed".into(),
+                ));
+            }
+            Err(TryAcquireError::NoPermits) => {
+                return Err(BackendError::Unavailable(
+                    "remote transaction fetch queue is full".into(),
+                ));
+            }
+        };
+        Arc::clone(&self.slots).acquire_owned().await.map_err(|_| {
+            BackendError::Unavailable("remote transaction fetch pool is closed".into())
+        })
+    }
+}
 
 /// Runs a CPU-bound decode closure on Tokio's blocking pool under the caller's tracing span while
 /// holding a permit from `slots` until the closure finishes, even if the awaiting future is
@@ -54,9 +116,20 @@ pub(crate) trait FromNodeBytes: ZcashDeserialize + Send + 'static {
         hex: String,
         slots: &Arc<Semaphore>,
     ) -> impl Future<Output = Result<Self, BackendError>> + Send {
+        Self::from_node_hex_with_guard(hex, slots, None)
+    }
+
+    /// Like [`Self::from_node_hex`], moving `guard` into the blocking decode task so an external
+    /// fetch permit stays held until the hex buffer is decoded and dropped, even on cancellation.
+    fn from_node_hex_with_guard(
+        hex: String,
+        slots: &Arc<Semaphore>,
+        guard: Option<OwnedSemaphorePermit>,
+    ) -> impl Future<Output = Result<Self, BackendError>> + Send {
         let slots = Arc::clone(slots);
         async move {
             spawn_bounded_decode(&slots, move || {
+                let _guard = guard;
                 let bytes = decode_hex(&hex).map_err(|error| {
                     BackendError::Unexpected(format!(
                         "remote zakura sent bad {} hex: {error}",

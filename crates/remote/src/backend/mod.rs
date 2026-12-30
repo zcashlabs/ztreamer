@@ -37,7 +37,9 @@ use ztreamer_backend::{BackendError, Subtrees, TreeState};
 
 use error::NodeCallError;
 use fetched_transaction::FetchedTransaction;
-use node_bytes::{DEFAULT_MAX_CONCURRENT_DECODES, FromNodeBytes as _, spawn_bounded_decode};
+use node_bytes::{
+    DEFAULT_MAX_CONCURRENT_DECODES, FetchBudget, FromNodeBytes as _, spawn_bounded_decode,
+};
 use shielded_pool::Pool;
 
 pub use error::RemoteConnectError;
@@ -70,6 +72,8 @@ pub struct RemoteBackend {
     mempool: Mutex<HashMap<transaction::Hash, UnminedTx>>,
     /// Bounds concurrent blocking decode tasks even when callers cancel awaiting RPC futures.
     decode_slots: Arc<Semaphore>,
+    /// Separate fetch budget acquired before `getrawtransaction` and held through decode.
+    tx_fetch_budget: FetchBudget,
 }
 
 impl std::fmt::Debug for RemoteBackend {
@@ -104,7 +108,14 @@ impl RemoteBackend {
             tree_states: Mutex::new(LruCache::new(TREE_CACHE_ENTRIES)),
             mempool: Mutex::default(),
             decode_slots: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DECODES)),
+            tx_fetch_budget: FetchBudget::default_tx(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tx_fetch_budget(mut self, active: usize, max_waiters: usize) -> Self {
+        self.tx_fetch_budget = FetchBudget::new(active, max_waiters);
+        self
     }
 
     /// Locks the tree-state cache. A panic in another holder leaves the cache valid.
@@ -175,7 +186,7 @@ impl RemoteBackend {
         if fetched.height().is_some() {
             return Ok(None);
         }
-        let unmined = UnminedTx::from(fetched.decode(&self.decode_slots).await?);
+        let unmined = UnminedTx::from(fetched.decode(&self.decode_slots, None).await?);
         self.lock_mempool().insert(id, unmined.clone());
         Ok(Some(unmined))
     }
