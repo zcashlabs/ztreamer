@@ -1127,3 +1127,130 @@ async fn stalled_history_stream_releases_permit_on_idle_timeout_even_without_pol
     assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
     drop(legacy_next);
 }
+
+#[tokio::test]
+async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_budget() {
+    let pq = sample_pq_address(&Network::Mainnet);
+    let make_utxo = |height: u32, index: u32, value: u64| AddressUtxo {
+        address: pq,
+        outpoint: transparent::OutPoint { hash: transaction::Hash([height as u8; 32]), index },
+        output: AddressUtxoOutput::Pq {
+            value: Amount::<NonNegative>::try_from(value).unwrap(),
+            lock: pq.pq_lock().unwrap(),
+        },
+        height: block::Height(height),
+    };
+    let utxos = vec![
+        // Filtered out by start_height=10 before conversion; u32::MAX index would fail conversion.
+        make_utxo(5, u32::MAX, 100),
+        make_utxo(10, 0, 200),
+        make_utxo(20, 1, 300),
+        // Filtered out by max_entries=2 before conversion; u32::MAX index would fail conversion.
+        make_utxo(30, u32::MAX, 400),
+    ];
+    let (service, _dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: None,
+        utxos,
+        history: Arc::default(),
+    });
+    let service = service
+        .with_work_limits(crate::WorkLimits::default().with_address(std::num::NonZeroUsize::new(1)))
+        .with_address_stream_idle_timeout(Duration::from_millis(80));
+    let req = proto::GetAddressUtxosArg {
+        addresses: vec![pq.to_string()],
+        start_height: 10,
+        max_entries: 2,
+    };
+
+    // 1. Streaming UTXOs holds the single Address permit until EOF, and filters before conversion.
+    let mut stream = service.address_utxos_stream(req.clone()).await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .is_err(),
+        "open UTXO stream must hold the address permit"
+    );
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.height, 10);
+    // Still holding permit between item 1 and item 2.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .is_err(),
+        "UTXO stream must keep holding the permit until drained"
+    );
+    let second = stream.next().await.unwrap().unwrap();
+    assert_eq!(second.height, 20);
+    assert!(stream.next().await.is_none());
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .expect("address permit must release after UTXO stream reaches EOF")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+
+    // 2. Dropping an active UTXO stream releases the permit immediately.
+    let dropped_stream = service.address_utxos_stream(req.clone()).await.unwrap();
+    drop(dropped_stream);
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .expect("dropping UTXO stream must release address permit")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+
+    // 3. Stalled unpolled UTXO stream releases the permit after idle timeout.
+    let mut stalled = service.address_utxos_stream(req.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            service.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .expect("idle timeout must release permit on unpolled UTXO stream")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+    assert_eq!(stalled.next().await.unwrap().unwrap_err().code(), tonic::Code::DeadlineExceeded);
+
+    // 4. Response byte cap enforces ResourceExhausted on both unary and streaming paths.
+    let one_len = prost::Message::encoded_len(&first);
+    let capped = service.clone().with_utxo_max_response_bytes(one_len);
+    let unary_err = capped.address_utxos(req.clone()).await.unwrap_err();
+    assert_eq!(unary_err.code(), tonic::Code::ResourceExhausted);
+
+    let mut capped_stream = capped.address_utxos_stream(req).await.unwrap();
+    assert_eq!(capped_stream.next().await.unwrap().unwrap().height, 10);
+    let stream_err = capped_stream.next().await.unwrap().unwrap_err();
+    assert_eq!(stream_err.code(), tonic::Code::ResourceExhausted);
+    // Erroring releases the permit immediately.
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            capped.taddress_balance(vec![pq.to_string()]),
+        )
+        .await
+        .expect("byte-budget error must release address permit")
+        .unwrap()
+        .value_zat,
+        1_000
+    );
+}

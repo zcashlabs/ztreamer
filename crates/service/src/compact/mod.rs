@@ -25,7 +25,7 @@ mod mempool;
 mod tree;
 pub(crate) mod work_limit;
 
-pub use address::DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT;
+pub use address::{DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT, MAX_UTXO_RESPONSE_BYTES};
 pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY,
@@ -67,6 +67,7 @@ pub struct CompactService {
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     address_stream_idle_timeout: Duration,
+    utxo_max_response_bytes: usize,
     ping_enabled: bool,
     pq_compact_support: bool,
 }
@@ -107,6 +108,7 @@ impl CompactService {
             subtree_roots: Arc::default(),
             mempool,
             address_stream_idle_timeout: DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT,
+            utxo_max_response_bytes: MAX_UTXO_RESPONSE_BYTES,
             ping_enabled: false,
             pq_compact_support: false,
         }
@@ -116,6 +118,13 @@ impl CompactService {
     /// `GetTaddressTransactions`, and `GetAddressUtxosStream`).
     pub const fn with_address_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.address_stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum encoded protobuf bytes returned by one `GetAddressUtxos` or
+    /// `GetAddressUtxosStream` response.
+    pub const fn with_utxo_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.utxo_max_response_bytes = max_bytes;
         self
     }
 
