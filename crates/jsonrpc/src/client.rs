@@ -15,7 +15,10 @@ use http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
 use http_body_util::{BodyExt as _, Full};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Serialize,
+    de::{DeserializeOwned, DeserializeSeed},
+};
 use serde_json::value::RawValue;
 use tracing::{Instrument, Span, field::Empty};
 
@@ -212,6 +215,25 @@ impl RpcClient {
         self.call_with(method, params, Retries::Retryable).await
     }
 
+    /// Calls `method` with `params` and decodes the result through `seed` without building
+    /// intermediate collections.
+    pub async fn call_with_seed<P, S, R>(
+        &self,
+        method: &str,
+        params: P,
+        seed: S,
+    ) -> Result<R, RpcError>
+    where
+        P: Serialize,
+        S: Clone + for<'de> DeserializeSeed<'de, Value = R>,
+    {
+        let params = envelope::encode_params(method, &params)?;
+        self.call_encoded_with(method, params.as_deref(), Retries::Retryable, |m, id, body| {
+            envelope::parse_response_seed(m, id, body, seed.clone())
+        })
+        .await
+    }
+
     /// Calls `method` as [`Self::call`] does, but retries only the failures in `retries`.
     pub async fn call_with<P, R>(
         &self,
@@ -224,16 +246,21 @@ impl RpcClient {
         R: DeserializeOwned,
     {
         let params = envelope::encode_params(method, &params)?;
-        self.call_encoded(method, params.as_deref(), retries).await
+        self.call_encoded_with(method, params.as_deref(), retries, envelope::parse_response::<R>)
+            .await
     }
 
     /// Calls `method` with pre-encoded `params` and decodes the result in an `rpc.call` span.
-    async fn call_encoded<R: DeserializeOwned>(
+    async fn call_encoded_with<R, F>(
         &self,
         method: &str,
         params: Option<&RawValue>,
         retries: Retries,
-    ) -> Result<R, RpcError> {
+        parse: F,
+    ) -> Result<R, RpcError>
+    where
+        F: Fn(&str, u64, &[u8]) -> Result<R, RpcError>,
+    {
         let uri = &self.inner.uri;
         let span = tracing::debug_span!(
             "rpc.call",
@@ -248,7 +275,7 @@ impl RpcClient {
             otel.status_code = Empty,
             otel.status_description = Empty,
         );
-        let result = self.attempts(method, params, retries).instrument(span.clone()).await;
+        let result = self.attempts(method, params, retries, &parse).instrument(span.clone()).await;
         if let Err(error) = &result {
             span.record("otel.status_code", "ERROR");
             span.record("otel.status_description", tracing::field::display(error));
@@ -257,12 +284,16 @@ impl RpcClient {
     }
 
     /// Sends `method` until it succeeds, or until `retries` and the retry policy stop it.
-    async fn attempts<R: DeserializeOwned>(
+    async fn attempts<R, F>(
         &self,
         method: &str,
         params: Option<&RawValue>,
         retries: Retries,
-    ) -> Result<R, RpcError> {
+        parse: &F,
+    ) -> Result<R, RpcError>
+    where
+        F: Fn(&str, u64, &[u8]) -> Result<R, RpcError>,
+    {
         let timeout = self.timeout_for(method);
         let max_retries = self.inner.retry.max_retries;
 
@@ -278,7 +309,7 @@ impl RpcClient {
                 },
             )?;
 
-            let error = match self.once::<R>(method, id, Bytes::from(body), timeout).await {
+            let error = match self.once(method, id, Bytes::from(body), timeout, parse).await {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
@@ -338,13 +369,17 @@ impl RpcClient {
         true
     }
 
-    async fn once<R: DeserializeOwned>(
+    async fn once<R, F>(
         &self,
         method: &str,
         id: u64,
         body: Bytes,
         timeout: Duration,
-    ) -> Result<R, RpcError> {
+        parse: &F,
+    ) -> Result<R, RpcError>
+    where
+        F: Fn(&str, u64, &[u8]) -> Result<R, RpcError>,
+    {
         let mut request = http::Request::post(self.inner.uri.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(body))
@@ -385,7 +420,7 @@ impl RpcClient {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 Err(RpcError::Unauthorized { method: method.to_owned(), status })
             }
-            status if status.is_success() => envelope::parse_response(method, id, &body),
+            status if status.is_success() => parse(method, id, &body),
             status => {
                 Err(RpcError::Http { method: method.to_owned(), status, body: preview(&body) })
             }

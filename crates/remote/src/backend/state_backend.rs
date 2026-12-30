@@ -15,16 +15,14 @@ use zakura_chain::{
     transparent,
 };
 use zakura_rpc::{
-    client::{
-        GetAddressBalanceRequest, GetAddressTxIdsRequest, GetAddressUtxosResponse,
-        GetRawMempoolResponse,
-    },
+    client::{GetAddressBalanceRequest, GetAddressTxIdsRequest, GetRawMempoolResponse},
     methods::GetAddressUtxosRequest,
 };
 use zakura_state::HashOrHeight;
 use ztreamer_backend::{
-    AddressUtxo, BackendError, BlockHandle, MinedTransaction, RawMinedTransaction, Rejection,
-    StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, AddressUtxoFilter, BackendError, BlockHandle, MinedTransaction,
+    RawMinedTransaction, Rejection, StandardFee, StateBackend, Submission, Subtrees,
+    TransparentAddress, TreeState,
 };
 
 use super::{
@@ -237,17 +235,27 @@ impl StateBackend for RemoteBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError> {
+        self.address_utxos_filtered(addresses, AddressUtxoFilter::default()).await
+    }
+
+    async fn address_utxos_filtered(
+        &self,
+        addresses: HashSet<TransparentAddress>,
+        filter: AddressUtxoFilter,
+    ) -> Result<Vec<AddressUtxo>, BackendError> {
         require_address_index(self.pq_address_index, &addresses)?;
         let request =
             GetAddressUtxosRequest::new(addresses.iter().map(ToString::to_string).collect(), false);
-        let utxos = match self.node.get_address_utxos(&request).await.map_err(NodeCallError)? {
-            GetAddressUtxosResponse::Utxos(utxos) => utxos,
-            GetAddressUtxosResponse::UtxosAndChainInfo(object) => object.utxos().clone(),
-        };
-        utxos
-            .iter()
-            .map(|utxo| pq_addresses::indexed_coin(utxo, &self.network, &addresses))
-            .collect()
+        let seed = pq_addresses::FilteredUtxosSeed::new(&self.network, &addresses, filter);
+        match self.node.get_address_utxos_with_seed(&request, seed.clone()).await {
+            Ok(utxos) => Ok(utxos),
+            Err(error) => {
+                if let Some(aborted) = seed.take_abort_error() {
+                    return Err(aborted);
+                }
+                Err(NodeCallError(error).into())
+            }
+        }
     }
 
     async fn mempool_transactions(&self) -> Result<Vec<UnminedTx>, BackendError> {

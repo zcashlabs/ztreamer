@@ -17,6 +17,10 @@ pub enum BackendError {
     /// Maps to `UNIMPLEMENTED`.
     #[error("{0}")]
     Unimplemented(String),
+    /// The response exceeded a configured resource budget before full materialization.
+    /// Maps to `RESOURCE_EXHAUSTED`.
+    #[error("{0}")]
+    ResourceExhausted(String),
 }
 
 /// A backend answer with an amount out of range is an answer that it should not have sent.
@@ -32,6 +36,7 @@ impl From<BackendError> for Status {
             BackendError::Unavailable(message) => Self::unavailable(message),
             BackendError::Unexpected(message) => Self::internal(message),
             BackendError::Unimplemented(message) => Self::unimplemented(message),
+            BackendError::ResourceExhausted(message) => Self::resource_exhausted(message),
         }
     }
 }
@@ -53,6 +58,10 @@ mod tests {
         assert_eq!(
             Status::from(BackendError::Unimplemented("d".into())).code(),
             tonic::Code::Unimplemented
+        );
+        assert_eq!(
+            Status::from(BackendError::ResourceExhausted("e".into())).code(),
+            tonic::Code::ResourceExhausted
         );
         assert_eq!(Status::from(BackendError::Unavailable("a".into())).message(), "a");
     }

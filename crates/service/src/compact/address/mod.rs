@@ -9,7 +9,7 @@ use futures_util::stream;
 use prost::Message as _;
 use tonic::Status;
 use zakura_chain::block;
-use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
+use ztreamer_backend::{AddressUtxo, AddressUtxoFilter, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
 pub use self::idle::DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT;
@@ -110,18 +110,7 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<Vec<proto::GetAddressUtxosReply>, Status> {
-        let (utxos, _permit) = self.fetch_filtered_utxos(request, WorkClass::Address).await?;
-        let max_bytes = self.utxo_max_response_bytes;
-        let mut total_bytes = 0usize;
-        let mut replies = Vec::with_capacity(utxos.len());
-        for utxo in utxos {
-            let reply = utxo_reply(utxo)?;
-            total_bytes = total_bytes.saturating_add(reply.encoded_len());
-            if total_bytes > max_bytes {
-                return Err(utxo_budget_exceeded(max_bytes));
-            }
-            replies.push(reply);
-        }
+        let (replies, _permit) = self.fetch_filtered_utxos(request, WorkClass::Address).await?;
         Ok(replies)
     }
 
@@ -129,23 +118,9 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<RpcStream<proto::GetAddressUtxosReply>, Status> {
-        let (utxos, permit) =
+        let (replies, permit) =
             self.fetch_filtered_utxos(request, WorkClass::AddressUtxoStream).await?;
-        let max_bytes = self.utxo_max_response_bytes;
-        let mut total_bytes = 0usize;
-        let mut iter = utxos.into_iter();
-        let inner = tokio_stream::iter(std::iter::from_fn(move || {
-            let utxo = iter.next()?;
-            let reply = match utxo_reply(utxo) {
-                Ok(reply) => reply,
-                Err(error) => return Some(Err(error)),
-            };
-            total_bytes = total_bytes.saturating_add(reply.encoded_len());
-            if total_bytes > max_bytes {
-                return Some(Err(utxo_budget_exceeded(max_bytes)));
-            }
-            Some(Ok(reply))
-        }));
+        let inner = tokio_stream::iter(replies.into_iter().map(Ok));
         Ok(idle_guarded_stream(inner, permit, self.address_stream_idle_timeout))
     }
 
@@ -153,7 +128,7 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
         work_class: WorkClass,
-    ) -> Result<(Vec<AddressUtxo>, WorkPermit), Status> {
+    ) -> Result<(Vec<proto::GetAddressUtxosReply>, WorkPermit), Status> {
         if request.addresses.len() > MAX_UTXO_ADDRESSES {
             return Err(Status::invalid_argument(format!(
                 "too many addresses: {} exceeds {MAX_UTXO_ADDRESSES}",
@@ -163,20 +138,33 @@ impl CompactService {
         let addresses = self.parse_addresses(request.addresses)?;
         self.check_address_support(&addresses)?;
         let permit = self.work_limit(work_class).admit().await?;
-        let mut utxos = self.backend.address_utxos(addresses).await?;
-        utxos.retain(|utxo| u64::from(utxo.height.0) >= request.start_height);
-        if let Ok(limit) = usize::try_from(request.max_entries)
-            && limit > 0
-        {
-            utxos.truncate(limit);
+        let max_bytes = self.utxo_max_response_bytes;
+        let filter = AddressUtxoFilter {
+            start_height: request.start_height,
+            max_entries: usize::try_from(request.max_entries).ok().filter(|&limit| limit > 0),
+            max_bytes: Some(max_bytes),
+        };
+        let utxos = self.backend.address_utxos_filtered(addresses, filter).await?;
+        // Defense in depth: re-apply exact protobuf byte budget and filter bounds even for custom
+        // `StateBackend` implementations, before returning to unary or streaming callers so no
+        // over-budget vector is ever retained.
+        let mut total_bytes = 0usize;
+        let mut replies = Vec::new();
+        for utxo in utxos {
+            if u64::from(utxo.height.0) < filter.start_height {
+                continue;
+            }
+            if filter.max_entries.is_some_and(|limit| replies.len() >= limit) {
+                break;
+            }
+            let reply = utxo_reply(utxo)?;
+            total_bytes = total_bytes.saturating_add(reply.encoded_len());
+            if total_bytes > max_bytes {
+                return Err(utxo_budget_exceeded(max_bytes));
+            }
+            replies.push(reply);
         }
-        for utxo in &utxos {
-            i32::try_from(utxo.outpoint.index)
-                .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?;
-            i64::try_from(u64::from(utxo.output.value()))
-                .map_err(|_| Status::out_of_range("transparent output value exceeds i64"))?;
-        }
-        Ok((utxos, permit))
+        Ok((replies, permit))
     }
 
     fn parse_addresses(

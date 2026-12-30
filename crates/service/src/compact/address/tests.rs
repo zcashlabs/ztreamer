@@ -1245,17 +1245,16 @@ async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_bu
     );
     assert_eq!(stalled.next().await.unwrap().unwrap_err().code(), tonic::Code::DeadlineExceeded);
 
-    // 4. Response byte cap enforces ResourceExhausted on both unary and streaming paths.
+    // 4. Response byte cap enforces ResourceExhausted up front on both unary and streaming paths,
+    // never retaining an over-budget vector in the stream iterator.
     let one_len = prost::Message::encoded_len(&first);
     let capped = service.clone().with_utxo_max_response_bytes(one_len);
     let unary_err = capped.address_utxos(req.clone()).await.unwrap_err();
     assert_eq!(unary_err.code(), tonic::Code::ResourceExhausted);
 
-    let mut capped_stream = capped.address_utxos_stream(req).await.unwrap();
-    assert_eq!(capped_stream.next().await.unwrap().unwrap().height, 10);
-    let stream_err = capped_stream.next().await.unwrap().unwrap_err();
+    let stream_err = capped.address_utxos_stream(req).await.err().unwrap();
     assert_eq!(stream_err.code(), tonic::Code::ResourceExhausted);
-    // Erroring releases the permit immediately.
+    // Rejecting up front releases the AddressUtxoStream permit immediately.
     drop(
         tokio::time::timeout(
             Duration::from_secs(1),
@@ -1268,5 +1267,26 @@ async fn utxo_stream_holds_permit_filters_before_conversion_and_enforces_byte_bu
         .await
         .expect("byte-budget error must release AddressUtxoStream permit")
         .unwrap(),
+    );
+
+    // 5. Backend estimated_encoded_bytes is always a conservative lower bound of prost encoded_len.
+    let legacy_addr = TransparentAddress::parse(LEGACY_MAINNET_ADDRESS, &Network::Mainnet).unwrap();
+    let legacy_utxo = AddressUtxo {
+        address: legacy_addr,
+        outpoint: transparent::OutPoint { hash: transaction::Hash([0x11; 32]), index: 0 },
+        output: AddressUtxoOutput::Legacy(transparent::Output {
+            value: Amount::<NonNegative>::try_from(1u64).unwrap(),
+            lock_script: transparent::Script::new(&[0x76, 0xa9]),
+        }),
+        height: block::Height(1),
+    };
+    let pq_utxo = make_utxo(10, 0, 200);
+    assert!(
+        legacy_utxo.estimated_encoded_bytes()
+            <= prost::Message::encoded_len(&super::utxo_reply(legacy_utxo).unwrap())
+    );
+    assert!(
+        pq_utxo.estimated_encoded_bytes()
+            <= prost::Message::encoded_len(&super::utxo_reply(pq_utxo).unwrap())
     );
 }

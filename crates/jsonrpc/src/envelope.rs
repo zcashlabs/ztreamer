@@ -1,6 +1,9 @@
 //! JSON-RPC 2.0 request and response bodies.
 
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize, Serializer,
+    de::{DeserializeOwned, DeserializeSeed},
+};
 use serde_json::value::RawValue;
 
 use crate::{RpcError, RpcErrorObject};
@@ -106,6 +109,35 @@ pub(crate) fn parse_response<R: DeserializeOwned>(
     let raw = response.result.map_or("null", RawValue::get);
     serde_json::from_str(raw)
         .map_err(|source| RpcError::Decode { method: method.to_owned(), source })
+}
+
+/// Parses a response body's `result` directly through `seed` without materializing intermediate
+/// collections, validating the JSON-RPC envelope, error object, and `expected_id`.
+pub(crate) fn parse_response_seed<S, R>(
+    method: &str,
+    expected_id: u64,
+    body: &[u8],
+    seed: S,
+) -> Result<R, RpcError>
+where
+    S: for<'de> DeserializeSeed<'de, Value = R>,
+{
+    let response: RawResponse<'_> =
+        serde_json::from_slice(body).map_err(|error| RpcError::Protocol {
+            method: method.to_owned(),
+            detail: format!("not a JSON-RPC response: {error}"),
+        })?;
+    if let Some(error) = response.error {
+        return Err(RpcError::from_object(method, error));
+    }
+    check_id(method, expected_id, response.id)?;
+    let raw = response.result.map_or("null", RawValue::get);
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let value = seed
+        .deserialize(&mut deserializer)
+        .map_err(|source| RpcError::Decode { method: method.to_owned(), source })?;
+    deserializer.end().map_err(|source| RpcError::Decode { method: method.to_owned(), source })?;
+    Ok(value)
 }
 
 fn check_id(method: &str, expected_id: u64, id: Option<&RawValue>) -> Result<(), RpcError> {

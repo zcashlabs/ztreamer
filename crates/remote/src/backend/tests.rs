@@ -848,3 +848,102 @@ async fn raw_transaction_fetch_budget_bounds_node_fetches_and_rejects_excess_wai
     assert_eq!(second_tx.data, expected_bytes);
     assert_eq!(tx_fetches.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn address_utxos_filtered_streams_without_materializing_skipped_or_over_budget_entries() {
+    use ztreamer_backend::AddressUtxoFilter;
+
+    let txid = transaction::Hash([0x22; 32]);
+    let utxo_json = |height: u32, idx: u32, value: u64| {
+        json!({
+            "address": ADDRESS,
+            "txid": txid.to_string(),
+            "outputIndex": idx,
+            "script": "51",
+            "satoshis": value,
+            "height": height,
+        })
+    };
+    let malformed_tail = json!({"not_a_utxo": true});
+
+    // Response contains:
+    // - height 5 (below start_height=10, skipped before validation)
+    // - height 10 (kept)
+    // - height 20 (kept if max_entries >= 2, skipped with IgnoredAny if max_entries == 1)
+    // - malformed_tail (proves max_entries == 1 skips without deserializing trailing entries and
+    //   max_bytes aborts deserialization early before reaching it)
+    let array_body =
+        json!(
+            [utxo_json(5, 0, 100), utxo_json(10, 1, 200), utxo_json(20, 2, 300), malformed_tail,]
+        );
+    let object_body = json!({
+        "utxos": [
+            utxo_json(5, 0, 100),
+            utxo_json(10, 1, 200),
+            malformed_tail,
+        ],
+        "hash": block_1().hash().to_string(),
+        "height": 20,
+    });
+
+    for (shape, body) in [("array", array_body.clone()), ("object", object_body)] {
+        let mock = mainnet(20, move |method, _| match method {
+            "getaddressutxos" => Reply::Result(body.clone()),
+            _ => Reply::Close,
+        })
+        .await;
+        let backend = backend(&mock).await;
+        let addresses = HashSet::from([address()]);
+
+        // start_height=10 + max_entries=1 returns only height 10 and ignores malformed_tail.
+        let one = backend
+            .address_utxos_filtered(
+                addresses.clone(),
+                AddressUtxoFilter { start_height: 10, max_entries: Some(1), max_bytes: None },
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1, "{shape}");
+        assert_eq!(one[0].height, block::Height(10), "{shape}");
+
+        // Tight max_bytes aborts with ResourceExhausted on the first kept entry before reaching
+        // malformed_tail.
+        let err = backend
+            .address_utxos_filtered(
+                addresses,
+                AddressUtxoFilter { start_height: 10, max_entries: None, max_bytes: Some(10) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BackendError::ResourceExhausted(_)),
+            "{shape}: expected ResourceExhausted, got {err:?}"
+        );
+    }
+
+    // With max_bytes equal to one UTXO's estimated size, the second entry aborts early with
+    // ResourceExhausted before malformed_tail is ever parsed.
+    let mock = mainnet(20, move |method, _| match method {
+        "getaddressutxos" => Reply::Result(array_body.clone()),
+        _ => Reply::Close,
+    })
+    .await;
+    let backend = backend(&mock).await;
+    let addresses = HashSet::from([address()]);
+    let one = backend
+        .address_utxos_filtered(
+            addresses.clone(),
+            AddressUtxoFilter { start_height: 10, max_entries: Some(1), max_bytes: None },
+        )
+        .await
+        .unwrap();
+    let one_bytes = one[0].estimated_encoded_bytes();
+    let err = backend
+        .address_utxos_filtered(
+            addresses,
+            AddressUtxoFilter { start_height: 10, max_entries: None, max_bytes: Some(one_bytes) },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BackendError::ResourceExhausted(_)), "{err:?}");
+}
