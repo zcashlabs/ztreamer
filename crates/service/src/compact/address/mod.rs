@@ -1,17 +1,18 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
 mod history;
+mod idle;
 
 use std::collections::HashSet;
 
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use futures_util::stream;
 use tonic::Status;
-use tracing::Instrument;
 use zakura_chain::block;
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
+pub use self::idle::DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT;
+use self::idle::{eager_idle_guarded_stream, idle_guarded_stream};
 use super::{CompactService, RpcStream, work_limit::WorkClass};
 
 const MAX_UTXO_ADDRESSES: usize = 1_000;
@@ -37,12 +38,13 @@ impl CompactService {
         };
         let raw_start = endpoint(range.start)?;
         let raw_end = endpoint(range.end)?;
-        let permit = self.work_limit(WorkClass::Address).admit().await?;
+        let permit = self.work_limit(WorkClass::AddressHistory).admit().await?;
+        let idle_timeout = self.address_stream_idle_timeout;
         if address.is_pq() {
             let start =
                 raw_start.ok_or_else(|| Status::invalid_argument("range.start is required"))?;
-            return history::pq_history(self.backend.clone(), address, start, raw_end, permit)
-                .await;
+            let stream = history::pq_history(self.backend.clone(), address, start, raw_end).await?;
+            return Ok(idle_guarded_stream(stream, permit, idle_timeout));
         }
         let tip = self.zakura_tip().await?;
         let mut start = raw_start.map_or(0, |height| height.min(tip));
@@ -59,38 +61,21 @@ impl CompactService {
             .await?;
 
         let service = self.clone();
-        let (sender, receiver) = mpsc::channel(1);
-        let producer = async move {
-            let _permit = permit;
-            for hash in transactions {
-                let outcome = tokio::select! {
-                    biased;
-                    () = sender.closed() => return,
-                    outcome = service.mined_transaction(hash) => outcome,
+        let inner = stream::try_unfold(
+            (service, transactions.into_iter()),
+            |(service, mut ids)| async move {
+                let Some(hash) = ids.next() else {
+                    return Ok(None);
                 };
-                match outcome {
-                    Ok(Some(transaction)) => {
-                        if sender.send(Ok(transaction)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = sender
-                            .send(Err(Status::unavailable(
-                                "Zakura address index referenced a missing transaction",
-                            )))
-                            .await;
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error)).await;
-                        return;
-                    }
+                match service.mined_transaction(hash).await? {
+                    Some(transaction) => Ok(Some((transaction, (service, ids)))),
+                    None => Err(Status::unavailable(
+                        "Zakura address index referenced a missing transaction",
+                    )),
                 }
-            }
-        };
-        tokio::spawn(producer.in_current_span());
-        Ok(Box::pin(ReceiverStream::new(receiver)))
+            },
+        );
+        Ok(eager_idle_guarded_stream(inner, permit, idle_timeout))
     }
 
     pub(crate) async fn taddress_balance(

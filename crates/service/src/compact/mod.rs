@@ -1,6 +1,6 @@
 //! Transport-independent requests over the serving snapshot of the head follower.
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 use tonic::Status;
@@ -25,13 +25,14 @@ mod mempool;
 mod tree;
 pub(crate) mod work_limit;
 
+pub use address::DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT;
 pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
 pub use work_limit::{
-    DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_MEMPOOL,
-    DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS, DEFAULT_MAX_CONCURRENT_RANGES,
-    DEFAULT_MAX_CONCURRENT_SEND_TRANSACTION, DEFAULT_MAX_CONCURRENT_TREE_STATE,
-    DEFAULT_MAX_CONCURRENT_UNARY_BLOCK, RANGE_ADMISSION_TIMEOUT, WORK_ADMISSION_TIMEOUT,
-    WorkLimits,
+    DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY,
+    DEFAULT_MAX_CONCURRENT_MEMPOOL, DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS,
+    DEFAULT_MAX_CONCURRENT_RANGES, DEFAULT_MAX_CONCURRENT_SEND_TRANSACTION,
+    DEFAULT_MAX_CONCURRENT_TREE_STATE, DEFAULT_MAX_CONCURRENT_UNARY_BLOCK, RANGE_ADMISSION_TIMEOUT,
+    WORK_ADMISSION_TIMEOUT, WorkLimits,
 };
 
 use self::{
@@ -65,6 +66,7 @@ pub struct CompactService {
     tree_state_cache: Arc<TreeStateCache>,
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
+    address_stream_idle_timeout: Duration,
     ping_enabled: bool,
     pq_compact_support: bool,
 }
@@ -104,9 +106,17 @@ impl CompactService {
             tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
             subtree_roots: Arc::default(),
             mempool,
+            address_stream_idle_timeout: DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT,
             ping_enabled: false,
             pq_compact_support: false,
         }
+    }
+
+    /// Sets the no-progress idle timeout for transparent-address streams (`GetTaddressTxids`,
+    /// `GetTaddressTransactions`, and `GetAddressUtxosStream`).
+    pub const fn with_address_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.address_stream_idle_timeout = timeout;
+        self
     }
 
     /// Configures the sizes of the in-memory RPC caches across all clones made after this call.
