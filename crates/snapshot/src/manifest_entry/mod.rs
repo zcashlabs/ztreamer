@@ -17,8 +17,9 @@ mod wire;
 pub use wire::WireError;
 
 /// The version of the manifest format. The JSON manifest of a snapshot and the Replicator
-/// `ManifestEntry` message use this version.
-pub const MANIFEST_VERSION: u32 = 1;
+/// `ManifestEntry` message use this version. Version 2 identifies manifests whose sealed ranges
+/// hold self-contained block records (compact protobuf plus contiguous Ironwood opaque payloads).
+pub const MANIFEST_VERSION: u32 = 2;
 
 /// The maximum number of ranges in one verification epoch.
 pub const MAX_RANGES: usize = 10;

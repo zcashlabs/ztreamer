@@ -162,9 +162,10 @@ struct DaemonArgs {
     #[arg(long)]
     pq_compact_support: bool,
 
-    /// Serve CompactTx.ironwoodOpaquePayloads from the uncompressed ironwood_payloads LMDB table
-    /// or volatile head in GetBlockRange and GetMempoolTx, and report
-    /// LightdInfo.ironwoodJoinSplitPayloadSupport = true. Off by default.
+    /// Serve CompactIronwoodOutput.opaquePayload from self-contained indexed block records and
+    /// the volatile head in GetBlockRange and GetMempoolTx, and report
+    /// LightdInfo.ironwoodJoinSplitPayloadSupport = true. Works identically in embedded and remote
+    /// modes. Off by default.
     #[arg(long)]
     ironwood_payload_support: bool,
 

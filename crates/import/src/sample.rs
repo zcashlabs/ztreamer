@@ -110,6 +110,10 @@ impl SamplePlan {
             let decoder = RangeDecoder::new(blob.as_ref()).map_err(|_| Check::Decode.at(start))?;
             for offset in self.offsets(start) {
                 let height = start.saturating_add(offset);
+                let raw_record = decoder
+                    .record_bytes(offset as usize)
+                    .map_err(|_| Check::Decode.at(height))?
+                    .to_vec();
                 let record =
                     decoder.record(offset as usize).map_err(|_| Check::Decode.at(height))?;
                 let node = |source| EpochError::Node { height, source };
@@ -124,7 +128,10 @@ impl SamplePlan {
                         return Ok(false);
                     };
                     let expected = expected.encode()?;
-                    Ok(record.encode().is_ok_and(|bytes| bytes == expected))
+                    // Compare against the exact stored record bytes (not a re-encoded decoded
+                    // view) so both canonical protobuf framing and the full contiguous Ironwood
+                    // opaque payload tail are authenticated against the trusted node.
+                    Ok(raw_record == expected)
                 })
                 .join_flattened()
                 .await

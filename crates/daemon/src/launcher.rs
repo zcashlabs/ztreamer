@@ -17,8 +17,8 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use eyre::{Result, WrapErr};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, Span, field::Empty, warn};
-use zakura_chain::parameters::{Network, NetworkUpgrade};
+use tracing::{Instrument as _, Span, field::Empty};
+use zakura_chain::parameters::Network;
 use ztreamer_protocol::{
     EncodedRangeServer, recovery::recovery_server::RecoveryServer,
     replicate::replicator_server::ReplicatorServer,
@@ -115,14 +115,6 @@ impl Launcher {
         if in_stage(span, components.historical().fill(&stage)).await?.is_break() {
             return Ok(());
         }
-        if let Some(nu9) = NetworkUpgrade::Nu9.activation_height(&network) {
-            let index = Arc::clone(&index);
-            tokio::task::spawn_blocking(move || {
-                index.seed_pre_nu9_ironwood_payloads_coverage(nu9.0)
-            })
-            .await
-            .wrap_err("seeding pre-NU9 ironwood payload coverage failed")??;
-        }
 
         let span = tracing::info_span!(
             parent: None,
@@ -179,13 +171,6 @@ impl Launcher {
         let caught_up = CaughtUp { follower, compact, head };
         if caught_up.reconcile(stage).await?.is_break() {
             return Ok(ControlFlow::Break(()));
-        }
-        if self.config.servers.ironwood_payload_support
-            && !caught_up.compact.lightd_info().ironwood_join_split_payload_support
-        {
-            warn!(
-                "ironwood payload support is enabled, but the index lacks complete ironwood_payloads coverage; re-index to advertise ironwoodJoinSplitPayloadSupport"
-            );
         }
         Ok(ControlFlow::Continue(caught_up))
     }

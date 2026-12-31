@@ -196,10 +196,9 @@ impl CompactService {
         self
     }
 
-    /// Serves `CompactTx.ironwoodOpaquePayloads` from the uncompressed `ironwood_payloads` LMDB
-    /// table or volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
-    /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set and coverage is complete.
-    /// Off by default.
+    /// Serves `CompactIronwoodOutput.opaquePayload` from self-contained indexed block records and
+    /// the volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
+    /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set. Off by default.
     pub const fn with_ironwood_payload_support(mut self, enabled: bool) -> Self {
         self.ironwood_payload_support = enabled;
         self
@@ -294,8 +293,8 @@ impl CompactService {
 
     /// Answers `GetLightdInfo`.
     pub fn lightd_info(&self) -> proto::LightdInfo {
-        let tip = self.snapshot().visible_tip;
-        let tip_height = tip.map_or(0, |tip| tip.height);
+        let snapshot = self.snapshot();
+        let tip_height = snapshot.visible_tip.map_or(0, |tip| tip.height);
         let network = self.backend.network();
         let next_upgrade =
             network.activation_list().into_iter().find(|(height, _)| height.0 > tip_height);
@@ -320,34 +319,22 @@ impl CompactService {
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
             pq_shielded_support: true,
-            ironwood_join_split_payload_support: self
-                .effective_ironwood_payload_support(&self.snapshot()),
+            ironwood_join_split_payload_support: self.ironwood_payload_support_enabled(),
             ..Default::default()
         }
     }
 
-    /// Returns `true` only when `ironwood_payload_support` is enabled AND both the durable index
-    /// and any volatile head blocks have verified complete `ironwood_payloads` coverage.
+    /// Returns `true` when `ironwood_payload_support` is enabled.
     ///
-    /// Pure in-memory check over `snapshot` (no LMDB reads or generation races on async workers).
-    pub(crate) fn effective_ironwood_payload_support(&self, snapshot: &ServingSnapshot) -> bool {
+    /// Every indexed and volatile block in schema 7/8 is self-contained (carrying both its
+    /// compact protobuf bytes and contiguous `1,690`-byte Ironwood opaque payload tail), so
+    /// payload serving is a pure serving-policy flag with no separate coverage watermark.
+    pub(crate) const fn ironwood_payload_support_enabled(&self) -> bool {
         const _: () = assert!(
             IRONWOOD_OPAQUE_PAYLOAD_BYTES == 1_690,
-            "lightwallet-protocol#3 requires 1,690-byte Ironwood opaque payloads"
+            "lightwallet-protocol#6 requires 1,690-byte Ironwood opaque payloads"
         );
-        if !self.ironwood_payload_support {
-            return false;
-        }
-        if let Some(tip) = snapshot.durable_tip
-            && !blocks::durable_ironwood_payloads_covered(
-                self.nu9_activation_height(),
-                snapshot.durable_ironwood_payloads_through,
-                tip.height,
-            )
-        {
-            return false;
-        }
-        snapshot.volatile_head.is_empty() || snapshot.volatile_ironwood_payloads_complete
+        self.ironwood_payload_support
     }
 
     /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is
@@ -360,12 +347,6 @@ impl CompactService {
     /// outputs, or `None` when NU8 is not scheduled.
     pub(crate) fn nu8_activation_height(&self) -> Option<u32> {
         NetworkUpgrade::Nu8.activation_height(&self.backend.network()).map(|height| height.0)
-    }
-
-    /// The first height on this network that can carry v7 `(4, 1)` `IronwoodJoinSplit` opaque
-    /// payloads, or `None` when NU9 is not scheduled.
-    pub(crate) fn nu9_activation_height(&self) -> Option<u32> {
-        NetworkUpgrade::Nu9.activation_height(&self.backend.network()).map(|height| height.0)
     }
 
     /// Answers `Ping`. Fails with `UNIMPLEMENTED` unless ping is enabled.

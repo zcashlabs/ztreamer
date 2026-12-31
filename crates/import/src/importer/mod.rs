@@ -62,7 +62,7 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument as _, Span, info};
 use zakura_chain::{block, parameters::Network};
 use ztreamer_blocking::{BlockingTask, BlockingTaskCancelled};
-use ztreamer_chain::codec::CompactBlockRecord;
+use ztreamer_chain::codec::{CompactBlockRecord, RANGE_FORMAT_VERSION};
 use ztreamer_index::index::{BlockId, Index, IndexError, IndexState, range_meta::NodeId};
 use ztreamer_snapshot::{epoch::Epoch, manifest::Manifest, manifest_entry::ManifestEntry};
 
@@ -172,6 +172,18 @@ pub enum ImportError {
         manifest: block::Hash,
         /// The genesis hash of the index.
         index: block::Hash,
+    },
+    /// A manifest entry uses a range format version this build cannot install.
+    #[error(
+        "manifest range at height {start_height} has range_version {manifest}, expected {expected}"
+    )]
+    RangeVersion {
+        /// The first height of the incompatible range.
+        start_height: u32,
+        /// The range version declared in the manifest.
+        manifest: u8,
+        /// The range version required by this build.
+        expected: u8,
     },
     /// The index is sealed at or above the manifest.
     #[error("index is sealed through {index}, at or above the manifest ({manifest})")]
@@ -421,7 +433,8 @@ impl Importer {
         Ok(retry.run("manifest", wait_for_shutdown(shutdown), || self.fetcher.manifest()).await?)
     }
 
-    /// Refuses a manifest for another network or genesis block than the index.
+    /// Refuses a manifest for another network, genesis block, or range format version before
+    /// mutating any local index state.
     fn check_identity(&self, manifest: &Manifest) -> Result<(), ImportError> {
         let network = &self.config.network;
         if manifest.network() != network.to_string() {
@@ -431,6 +444,15 @@ impl Importer {
         if manifest.genesis_hash() != network.genesis_hash() {
             let (manifest, index) = (manifest.genesis_hash(), network.genesis_hash());
             return Err(ImportError::Genesis { manifest, index });
+        }
+        if let Some(entry) =
+            manifest.entries().iter().find(|entry| entry.range_version != RANGE_FORMAT_VERSION)
+        {
+            return Err(ImportError::RangeVersion {
+                start_height: entry.start_height,
+                manifest: entry.range_version,
+                expected: RANGE_FORMAT_VERSION,
+            });
         }
         Ok(())
     }

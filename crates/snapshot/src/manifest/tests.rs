@@ -174,8 +174,8 @@ fn json_that_breaks_a_rule_is_refused() {
         ),
         (
             "a wrong version",
-            |manifest| manifest.manifest_version = 2,
-            |error| matches!(error, ManifestError::Version { version: 2 }),
+            |manifest| manifest.manifest_version = 1,
+            |error| matches!(error, ManifestError::Version { version: 1 }),
         ),
         (
             "sealed_through after the last entry",
