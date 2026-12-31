@@ -6,6 +6,7 @@ use ztreamer_protocol::{compact_bytes, proto};
 
 use crate::{
     codec::{CodecError, CompactBlockRecord, TreeSizes},
+    epk_shift,
     types::{
         CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, CompactSaplingOutput,
         CompactShieldedAction, CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
@@ -56,115 +57,110 @@ const _: () = assert!(
 );
 const _: () = assert!(key_len(16) == JOIN_SPLIT_KEY_LEN);
 
-impl CompactBlockRecord {
-    // Wire-format changes here must also update `ProtoLayout` (guarded by
-    // `direct_encode_matches_prost_byte_for_byte_across_block_shapes` in `codec/tests.rs`).
-    pub fn to_proto(&self) -> proto::CompactBlock {
-        proto::CompactBlock {
-            height: self.height.into(),
-            hash: self.hash.0.to_vec(),
-            prev_hash: self.previous_hash.0.to_vec(),
-            time: self.time,
-            header: Vec::new(),
-            vtx: self.transactions.iter().map(transaction).collect(),
-            chain_metadata: Some(proto::ChainMetadata {
-                sapling_commitment_tree_size: self.end_tree_sizes.sapling,
-                orchard_commitment_tree_size: self.end_tree_sizes.orchard,
-                ironwood_commitment_tree_size: self.end_tree_sizes.ironwood,
-            }),
-            ironwood_opaque_payloads_included: false,
-        }
+// Wire-format changes here must also update `ProtoLayout` (guarded by
+// `direct_encode_matches_prost_byte_for_byte_across_block_shapes` in `codec/tests.rs`).
+pub(crate) fn to_proto(record: &CompactBlockRecord) -> proto::CompactBlock {
+    proto::CompactBlock {
+        height: record.height.into(),
+        hash: record.hash.0.to_vec(),
+        prev_hash: record.previous_hash.0.to_vec(),
+        time: record.time,
+        header: Vec::new(),
+        vtx: record.transactions.iter().map(transaction).collect(),
+        chain_metadata: Some(proto::ChainMetadata {
+            sapling_commitment_tree_size: record.end_tree_sizes.sapling,
+            orchard_commitment_tree_size: record.end_tree_sizes.orchard,
+            ironwood_commitment_tree_size: record.end_tree_sizes.ironwood,
+        }),
+        ironwood_opaque_payloads_included: false,
     }
+}
 
-    pub(crate) fn from_proto(
-        block: compact_bytes::CompactBlock,
-        payload_tail: &[u8],
-    ) -> Result<Self, CodecError> {
-        if block.ironwood_opaque_payloads_included {
-            return Err(CodecError::InvalidRecord);
-        }
-        let trees = block.chain_metadata.ok_or(CodecError::InvalidRecord)?;
-        let (chunks, remainder) = payload_tail.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>();
-        if !remainder.is_empty() {
-            return Err(CodecError::InvalidRecord);
-        }
-        let mut payloads = chunks.iter();
-        let transactions = block
-            .vtx
-            .into_iter()
-            .map(|tx| {
-                if tx.ironwood_bundle_variant != u32::from(!tx.ironwood_join_splits.is_empty())
-                    || (!tx.ironwood_actions.is_empty() && !tx.ironwood_join_splits.is_empty())
-                {
-                    return Err(CodecError::InvalidRecord);
-                }
-                let ironwood = if tx.ironwood_bundle_variant == 1 {
-                    let bundle = CompactIronwoodBundle::JoinSplits(
-                        tx.ironwood_join_splits
-                            .into_iter()
-                            .map(|record| decode_join_split(record, &mut payloads))
-                            .collect::<Result<_, _>>()?,
-                    );
-                    bundle.check()?;
-                    Some(bundle)
-                } else {
-                    CompactIronwoodBundle::legacy(
-                        tx.ironwood_actions
-                            .into_iter()
-                            .map(decode_action)
-                            .collect::<Result<_, _>>()?,
-                    )
-                };
-                Ok(CompactTransaction {
-                    index: tx.index,
-                    txid: transaction::Hash(array(tx.txid)?),
-                    fee: tx.fee,
-                    sapling_spends: tx
-                        .spends
-                        .into_iter()
-                        .map(|spend| array(spend.nf))
-                        .collect::<Result<_, _>>()?,
-                    sapling_outputs: tx
-                        .outputs
-                        .into_iter()
-                        .map(|output| {
-                            Ok(CompactSaplingOutput {
-                                cmu: array(output.cmu)?,
-                                ephemeral_key: array(output.ephemeral_key)?,
-                                ciphertext: array(output.ciphertext)?,
-                            })
-                        })
-                        .collect::<Result<_, CodecError>>()?,
-                    orchard_spend_nullifiers: tx
-                        .orchard_spend_nullifiers
-                        .into_iter()
-                        .map(array)
-                        .collect::<Result<_, _>>()?,
-                    orchard_actions: tx
-                        .actions
-                        .into_iter()
-                        .map(decode_action)
-                        .collect::<Result<_, _>>()?,
-                    ironwood,
-                })
-            })
-            .collect::<Result<Vec<_>, CodecError>>()?;
-        if payloads.next().is_some() {
-            return Err(CodecError::InvalidRecord);
-        }
-        Ok(Self {
-            height: block.height.try_into().map_err(|_| CodecError::InvalidRecord)?,
-            hash: block::Hash(array(block.hash)?),
-            previous_hash: block::Hash(array(block.prev_hash)?),
-            time: block.time,
-            transactions,
-            end_tree_sizes: TreeSizes {
-                sapling: trees.sapling_commitment_tree_size,
-                orchard: trees.orchard_commitment_tree_size,
-                ironwood: trees.ironwood_commitment_tree_size,
-            },
-        })
+pub(crate) fn from_proto(
+    block: compact_bytes::CompactBlock,
+    payload_tail: &[u8],
+) -> Result<CompactBlockRecord, CodecError> {
+    if block.ironwood_opaque_payloads_included {
+        return Err(CodecError::InvalidRecord);
     }
+    let trees = block.chain_metadata.ok_or(CodecError::InvalidRecord)?;
+    let (chunks, remainder) = payload_tail.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>();
+    if !remainder.is_empty() {
+        return Err(CodecError::InvalidRecord);
+    }
+    let mut payloads = chunks.iter();
+    let transactions = block
+        .vtx
+        .into_iter()
+        .map(|tx| {
+            if tx.ironwood_bundle_variant != u32::from(!tx.ironwood_join_splits.is_empty())
+                || (!tx.ironwood_actions.is_empty() && !tx.ironwood_join_splits.is_empty())
+            {
+                return Err(CodecError::InvalidRecord);
+            }
+            let ironwood = if tx.ironwood_bundle_variant == 1 {
+                let bundle = CompactIronwoodBundle::JoinSplits(
+                    tx.ironwood_join_splits
+                        .into_iter()
+                        .map(|record| decode_join_split(record, &mut payloads))
+                        .collect::<Result<_, _>>()?,
+                );
+                bundle.check()?;
+                Some(bundle)
+            } else {
+                CompactIronwoodBundle::legacy(
+                    tx.ironwood_actions.into_iter().map(decode_action).collect::<Result<_, _>>()?,
+                )
+            };
+            Ok(CompactTransaction {
+                index: tx.index,
+                txid: transaction::Hash(array(tx.txid)?),
+                fee: tx.fee,
+                sapling_spends: tx
+                    .spends
+                    .into_iter()
+                    .map(|spend| array(spend.nf))
+                    .collect::<Result<_, _>>()?,
+                sapling_outputs: tx
+                    .outputs
+                    .into_iter()
+                    .map(|output| {
+                        Ok(CompactSaplingOutput {
+                            cmu: array(output.cmu)?,
+                            ephemeral_key: array(output.ephemeral_key)?,
+                            ciphertext: array(output.ciphertext)?,
+                        })
+                    })
+                    .collect::<Result<_, CodecError>>()?,
+                orchard_spend_nullifiers: tx
+                    .orchard_spend_nullifiers
+                    .into_iter()
+                    .map(array)
+                    .collect::<Result<_, _>>()?,
+                orchard_actions: tx
+                    .actions
+                    .into_iter()
+                    .map(decode_action)
+                    .collect::<Result<_, _>>()?,
+                ironwood,
+            })
+        })
+        .collect::<Result<Vec<_>, CodecError>>()?;
+    if payloads.next().is_some() {
+        return Err(CodecError::InvalidRecord);
+    }
+    Ok(CompactBlockRecord {
+        height: block.height.try_into().map_err(|_| CodecError::InvalidRecord)?,
+        hash: block::Hash(array(block.hash)?),
+        previous_hash: block::Hash(array(block.prev_hash)?),
+        time: block.time,
+        transactions,
+        end_tree_sizes: TreeSizes {
+            sapling: trees.sapling_commitment_tree_size,
+            orchard: trees.orchard_commitment_tree_size,
+            ironwood: trees.ironwood_commitment_tree_size,
+        },
+    })
 }
 
 /// Selects which transactions [`ProtoLayout`] includes when measuring and encoding a block.
@@ -321,11 +317,17 @@ fn decode_action(
     })
 }
 
-/// Empty bytes are `None`. A record from a build without `epk-shift` has no shifted keys, and a
-/// record from a build with it has them, so the format version keeps the two apart.
+/// Empty bytes are `None`. Plain builds (`!epk_shift::ENABLED`) reject non-empty shifted keys so
+/// version 5 records cannot carry field 5 or exceed `ACTION_SIZE_BOUND`.
 fn optional_array<const N: usize>(bytes: impl AsRef<[u8]>) -> Result<Option<[u8; N]>, CodecError> {
     let bytes = bytes.as_ref();
-    (!bytes.is_empty()).then(|| array(bytes)).transpose()
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if !epk_shift::ENABLED {
+        return Err(CodecError::InvalidRecord);
+    }
+    Ok(Some(array(bytes)?))
 }
 
 fn array<const N: usize>(bytes: impl AsRef<[u8]>) -> Result<[u8; N], CodecError> {

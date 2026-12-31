@@ -62,7 +62,7 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument as _, Span, info};
 use zakura_chain::{block, parameters::Network};
 use ztreamer_blocking::{BlockingTask, BlockingTaskCancelled};
-use ztreamer_chain::codec::{CompactBlockRecord, RANGE_FORMAT_VERSION};
+use ztreamer_chain::codec::{CompactBlockRecord, MAX_RANGE_BLOB_BYTES, RANGE_FORMAT_VERSION};
 use ztreamer_index::index::{BlockId, Index, IndexError, IndexState, range_meta::NodeId};
 use ztreamer_snapshot::{epoch::Epoch, manifest::Manifest, manifest_entry::ManifestEntry};
 
@@ -184,6 +184,19 @@ pub enum ImportError {
         manifest: u8,
         /// The range version required by this build.
         expected: u8,
+    },
+    /// A manifest entry declares a range blob size above the maximum valid range encoding, or the
+    /// manifest's total declared blob size overflows `u64`.
+    #[error(
+        "manifest range at height {start_height} declares blob_len {blob_len}, above maximum {max}"
+    )]
+    BlobTooLarge {
+        /// The first height of the oversized range.
+        start_height: u32,
+        /// The blob length declared in the manifest.
+        blob_len: u64,
+        /// The maximum valid packed range blob length.
+        max: u64,
     },
     /// The index is sealed at or above the manifest.
     #[error("index is sealed through {index}, at or above the manifest ({manifest})")]
@@ -445,14 +458,28 @@ impl Importer {
             let (manifest, index) = (manifest.genesis_hash(), network.genesis_hash());
             return Err(ImportError::Genesis { manifest, index });
         }
-        if let Some(entry) =
-            manifest.entries().iter().find(|entry| entry.range_version != RANGE_FORMAT_VERSION)
-        {
-            return Err(ImportError::RangeVersion {
-                start_height: entry.start_height,
-                manifest: entry.range_version,
-                expected: RANGE_FORMAT_VERSION,
-            });
+        let mut total_bytes = 0u64;
+        for entry in manifest.entries() {
+            if entry.range_version != RANGE_FORMAT_VERSION {
+                return Err(ImportError::RangeVersion {
+                    start_height: entry.start_height,
+                    manifest: entry.range_version,
+                    expected: RANGE_FORMAT_VERSION,
+                });
+            }
+            if entry.blob_len > MAX_RANGE_BLOB_BYTES {
+                return Err(ImportError::BlobTooLarge {
+                    start_height: entry.start_height,
+                    blob_len: entry.blob_len,
+                    max: MAX_RANGE_BLOB_BYTES,
+                });
+            }
+            total_bytes =
+                total_bytes.checked_add(entry.blob_len).ok_or(ImportError::BlobTooLarge {
+                    start_height: entry.start_height,
+                    blob_len: entry.blob_len,
+                    max: MAX_RANGE_BLOB_BYTES,
+                })?;
         }
         Ok(())
     }

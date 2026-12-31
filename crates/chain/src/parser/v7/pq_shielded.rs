@@ -51,27 +51,33 @@ pub(crate) fn parse(
     };
 
     let mut payloads = ironwood.payloads().iter();
-    let mut records = Vec::with_capacity(ironwood.joinsplits().len());
-    for record in ironwood.joinsplits() {
-        let mut outputs = Vec::with_capacity(record.outputs.len());
-        for output in &record.outputs {
-            let payload = payloads.next().ok_or_else(invalid)?;
-            let opaque_payload =
-                IronwoodOpaquePayload::from_slice(payload.as_bytes()).ok_or_else(invalid)?;
-            outputs.push(CompactIronwoodOutput {
-                commitment: output.cmx().to_bytes(),
-                ephemeral_key: output.ephemeral_key().0,
-                ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_BYTES]
-                    .try_into()
-                    .expect("encrypted note contains compact prefix"),
-                opaque_payload,
-            });
-        }
-        records.push(CompactJoinSplit {
-            nullifiers: record.nullifiers.iter().map(|nf| nf.to_bytes()).collect(),
-            outputs,
-        });
-    }
+    let records: Vec<CompactJoinSplit> = ironwood
+        .joinsplits()
+        .iter()
+        .map(|record| {
+            let outputs = record
+                .outputs
+                .iter()
+                .map(|output| {
+                    let payload = payloads.next().ok_or_else(invalid)?;
+                    let opaque_payload = IronwoodOpaquePayload::from_slice(payload.as_bytes())
+                        .ok_or_else(invalid)?;
+                    Ok(CompactIronwoodOutput {
+                        commitment: output.cmx().to_bytes(),
+                        ephemeral_key: output.ephemeral_key().0,
+                        ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_BYTES]
+                            .try_into()
+                            .expect("encrypted note contains compact prefix"),
+                        opaque_payload,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(CompactJoinSplit {
+                nullifiers: record.nullifiers.iter().map(|nf| nf.to_bytes()).collect(),
+                outputs,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if payloads.next().is_some() || records.is_empty() {
         return Err(invalid());
     }

@@ -187,7 +187,8 @@ use ztreamer_chain::codec::RANGE_SIZE;
 const MAX_READERS: u32 = 1_024;
 
 /// The index schema. Schemas 7 and 8 store self-contained block records carrying both compact
-/// protobuf bytes and contiguous `(4, 1)` Ironwood opaque payloads (plain in 7, `epk-shift` in 8).
+/// protobuf bytes and contiguous `(4, 1)` Ironwood opaque payloads (plain in 7, `epk-shift` in 8;
+/// schemas 5–6 were reserved by an unmerged sidecar layout).
 pub const SCHEMA_VERSION: u32 = if ztreamer_chain::epk_shift::ENABLED { 8 } else { 7 };
 pub const PERSIST_DEPTH: u32 = 10;
 pub const SEAL_DEPTH: u32 = 100;

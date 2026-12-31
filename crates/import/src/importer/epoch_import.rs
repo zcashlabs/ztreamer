@@ -92,7 +92,8 @@ impl EpochImport {
     /// The span of the work on the epoch at `at`, from its fetch to its install.
     pub(crate) fn epoch_span(&self, at: usize) -> Span {
         let epoch = self.manifest_epoch(at);
-        let bytes: u64 = epoch.entries().iter().map(|entry| entry.blob_len).sum();
+        let bytes: u64 =
+            epoch.entries().iter().map(|entry| entry.blob_len).fold(0u64, u64::saturating_add);
         tracing::info_span!(
             "import.epoch",
             end_height = epoch.end_height(),
@@ -106,7 +107,12 @@ impl EpochImport {
     /// The bytes of the blobs of the epoch at `at`, at most [`MAX_BLOB_BYTES_BEFORE_INSTALL`].
     /// The epoch holds this part of the byte budget from its fetch to its install.
     pub(crate) fn blob_bytes_in_budget(&self, at: usize) -> u32 {
-        let bytes: u64 = self.manifest_epoch(at).entries().iter().map(|entry| entry.blob_len).sum();
+        let bytes: u64 = self
+            .manifest_epoch(at)
+            .entries()
+            .iter()
+            .map(|entry| entry.blob_len)
+            .fold(0u64, u64::saturating_add);
         u32::try_from(bytes.min(MAX_BLOB_BYTES_BEFORE_INSTALL))
             .expect("`MAX_BLOB_BYTES_BEFORE_INSTALL` fits in a `u32`")
     }

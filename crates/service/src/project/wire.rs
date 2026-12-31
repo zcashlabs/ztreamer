@@ -278,6 +278,9 @@ impl WireProjector {
                 );
             }
         }
+        // Non-payload modes rely on stored blocks already passing canonical validation at ingest/
+        // import; payload-splicing mode re-verifies variant/JoinSplit equivalence before consuming
+        // tail chunks.
         if payload_chunks.is_some() && saw_variant_1 != saw_join_splits {
             return Err(CodecError::InvalidRecord);
         }

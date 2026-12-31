@@ -7,6 +7,7 @@ use zakura_chain::{
     serialization::{SerializationError, ZcashSerialize as _},
     transaction,
 };
+use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplitShape;
 
 use crate::codec::{CodecError, CompactBlockRecord, TreeSizes};
 
@@ -222,8 +223,6 @@ impl CompactIronwoodBundle {
     /// lists whose record dimensions match v7 consensus shapes without mixing payments (`2x2` /
     /// `5x5`) and key switches (`10x2`).
     pub(crate) fn check(&self) -> Result<(), CodecError> {
-        use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplitShape;
-
         match self {
             Self::Legacy(actions) if actions.is_empty() => Err(CodecError::InvalidRecord),
             Self::Legacy(_) => Ok(()),

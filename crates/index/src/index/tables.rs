@@ -328,6 +328,7 @@ impl<'txn> SealedRange<'txn> {
     /// only. Thus this method decodes each record, in height order. Each record must:
     ///
     /// - obey the rules of [`CompactBlockRecord::encode`],
+    /// - match [`CompactBlockRecord::encode_into`] byte-for-byte (canonical wire encoding),
     /// - have the height that its position gives,
     /// - link to the block below it,
     /// - have tree sizes that are not smaller than the tree sizes of the block below it.
@@ -357,10 +358,9 @@ impl<'txn> SealedRange<'txn> {
             let record: CompactBlockRecord = self
                 .read(height)
                 .and_then(|record: CompactBlockRecord| {
-                    record.check()?;
                     // Verify that the stored wire bytes match canonical encoding byte-for-byte
-                    // so noncanonical/retired fields cannot bypass decoded checks and leak through
-                    // zero-decode serving.
+                    // (which also runs `record.check()`) so noncanonical/retired fields cannot
+                    // bypass decoded checks and leak through zero-decode serving.
                     canonical.clear();
                     record.encode_into(&mut canonical)?;
                     if canonical.as_slice() != raw {

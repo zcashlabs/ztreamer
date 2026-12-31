@@ -2104,13 +2104,22 @@ async fn reorg_before_first_poll_rejects_admitted_durable_range_stream() {
 
     let records: Vec<_> = (0..10).map(|h| record(h, Vec::new())).collect();
     let ctx = EphemeralService::with_records(&records, None).await;
+
+    // Admit all three range cursors (pre-framed, projected, and generic `range_as`) BEFORE the
+    // reorg, without polling any of them yet.
     let mut frames =
         match ctx.service.encoded_range_frames(Request::new(range(5, 8)), false).await.unwrap() {
             EncodedRangeFrames::Frames(response) => response.into_inner(),
             EncodedRangeFrames::Fallback(_) => panic!("expected pre-framed stream"),
         };
+    let mut projected = ctx
+        .service
+        .encoded_range(range_with_pools(5, 8, &[proto::PoolType::Orchard as i32]), false)
+        .await
+        .unwrap();
+    let mut generic = ctx.service.encoded_range(range(5, 8), false).await.unwrap();
 
-    // Replace blocks 6..=9 on a fork AFTER admission but BEFORE the stream's first poll.
+    // Replace blocks 6..=9 on a fork AFTER admission but BEFORE any stream's first poll.
     let anchor =
         ctx.index.latest().unwrap().block::<ztreamer_chain::codec::RecordHeader>(5).unwrap();
     let mut prev = anchor.hash;
@@ -2128,7 +2137,15 @@ async fn reorg_before_first_poll_rejects_admitted_durable_range_stream() {
 
     let err = frames.next().await.unwrap().unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable);
-    assert!(err.message().contains("reorganized"), "{}", err.message());
+    assert!(err.message().contains("reorganized"), "framed: {}", err.message());
+
+    let err = projected.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert!(err.message().contains("reorganized"), "projected: {}", err.message());
+
+    let err = generic.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert!(err.message().contains("reorganized"), "generic: {}", err.message());
 }
 
 #[tokio::test]

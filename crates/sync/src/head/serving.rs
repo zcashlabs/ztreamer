@@ -99,6 +99,7 @@ impl ServingSnapshot {
         for block in &volatile_head {
             if block.height != expected_height
                 || previous_hash.is_some_and(|hash| block.previous_hash != hash)
+                || block.check_record_bounds().is_err()
             {
                 return Err(SnapshotError);
             }

@@ -1515,8 +1515,45 @@ fn self_contained_joinsplit_payloads_survive_seal_install_and_reorg() {
             .contains_block(BlockId::new(RANGE_SIZE + 2, records[(RANGE_SIZE + 2) as usize].hash))
             .unwrap()
     );
+    drop(after);
 
-    // Canonical check rejects an imported range blob carrying retired/unknown tag 13.
+    // Deep reorg across the sealed boundary replaces the sealed JoinSplit payload atomically.
+    let mut deep_fork = Vec::new();
+    let mut deep_prev = records[41].hash;
+    let mut deep_sizes = records[41].end_tree_sizes;
+    for h in 42..=(RANGE_SIZE + 2) {
+        let txs = if h == 42 { vec![make_joinsplit_tx(0xdd)] } else { Vec::new() };
+        let mut r = record(h, txs);
+        r.hash.0[31] ^= 0x55;
+        r.previous_hash = deep_prev;
+        deep_sizes = deep_sizes.checked_add(r.additions()).unwrap();
+        r.end_tree_sizes = deep_sizes;
+        deep_prev = r.hash;
+        deep_fork.push(r);
+    }
+    let after_state = source.state().unwrap();
+    source
+        .replace_deep_suffix(
+            after_state.generation(),
+            BlockId::new(41, records[41].hash),
+            deep_fork.clone(),
+            Some(RANGE_SIZE - 1),
+        )
+        .unwrap();
+    let deep_snap = source.latest().unwrap();
+    assert_eq!(deep_snap.block::<CompactBlockRecord>(42).unwrap(), deep_fork[0]);
+    let mut deep_tail = Vec::new();
+    deep_snap
+        .read_encoded_blocks(42, 42, |block: EncodedBlockRef<'_>| {
+            deep_tail.extend_from_slice(block.ironwood_payloads);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(deep_tail[..IRONWOOD_OPAQUE_PAYLOAD_BYTES].iter().all(|&b| b == 0xdd));
+    assert!(deep_tail[IRONWOOD_OPAQUE_PAYLOAD_BYTES..].iter().all(|&b| b == 0xde));
+
+    // Canonical check rejects an imported range blob carrying retired/unknown tag 13 while
+    // preserving exact canonical outer field order (tag 7 before tag 8).
     let mut noncanonical_records: Vec<_> = (0..RANGE_SIZE).map(|h| record(h, Vec::new())).collect();
     noncanonical_records[0].transactions.push(make_joinsplit_tx(0x11));
     noncanonical_records[0].end_tree_sizes.ironwood = 2;
@@ -1527,11 +1564,13 @@ fn self_contained_joinsplit_payloads_survive_seal_install_and_reorg() {
     // Inject retired field 13 into block 0's compact protobuf (ignored by prost decode, caught by
     // canonical re-encode comparison).
     let mut raw0 = noncanonical_records[0].to_proto();
+    let meta = raw0.chain_metadata.take().unwrap();
     let mut tx_bytes = prost::Message::encode_to_vec(&raw0.vtx[0]);
     prost::encoding::bytes::encode(13, &vec![0x99; 32], &mut tx_bytes);
     raw0.vtx.clear();
     let mut payload = prost::Message::encode_to_vec(&raw0);
     prost::encoding::bytes::encode(7, &tx_bytes, &mut payload);
+    prost::encoding::message::encode(8, &meta, &mut payload);
     let tail_bytes = 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES;
     let tail = rows[0][rows[0].len() - tail_bytes..].to_vec();
     let mut mutated = rows[0][..1 + 4 + 32 + 32].to_vec();

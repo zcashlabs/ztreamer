@@ -454,3 +454,69 @@ fn unchanged_head_poll_reuses_volatile_head_allocation() {
         assert!(after.tip_fresh);
     });
 }
+
+#[test]
+fn volatile_head_rejects_malformed_or_oversized_joinsplits_without_mutating_snapshot() {
+    use std::sync::Arc;
+    use zakura_chain::transaction;
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, CompactTransaction,
+        IronwoodOpaquePayload,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = Arc::new(open_index(dir.path()));
+    let state = index.state().unwrap();
+    let follower = HeadFollower::new(Arc::clone(&index), state);
+    let before = follower.snapshot();
+
+    // 10 nullifiers with 0 outputs violates JoinSplit dimensions.
+    let malformed_tx = CompactTransaction {
+        index: 1,
+        txid: transaction::Hash([1; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood: Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+            nullifiers: vec![[2; 32]; 10],
+            outputs: Vec::new(),
+        }])),
+    };
+    let malformed = ztreamer_chain::test_utils::record(0, vec![malformed_tx]);
+    assert!(follower.publish_head(state, vec![malformed]).is_err());
+    assert_eq!(follower.snapshot(), before);
+
+    // 1,184 outputs exceed MAX_IRONWOOD_PAYLOAD_BYTES (2,000,000 B).
+    let output = CompactIronwoodOutput {
+        commitment: [3; 32],
+        ephemeral_key: [4; 32],
+        ciphertext: [5; 52],
+        opaque_payload: IronwoodOpaquePayload::filled(0x77),
+    };
+    let mut splits =
+        vec![
+            CompactJoinSplit { nullifiers: vec![[6; 32]; 5], outputs: vec![output.clone(); 5] };
+            236
+        ];
+    splits.extend(std::iter::repeat_n(
+        CompactJoinSplit { nullifiers: vec![[6; 32]; 2], outputs: vec![output; 2] },
+        2,
+    ));
+    let oversized = ztreamer_chain::test_utils::record(
+        0,
+        vec![CompactTransaction {
+            index: 1,
+            txid: transaction::Hash([2; 32]),
+            fee: 0,
+            orchard_spend_nullifiers: Vec::new(),
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood: Some(CompactIronwoodBundle::JoinSplits(splits)),
+        }],
+    );
+    assert!(follower.publish_head(state, vec![oversized]).is_err());
+    assert_eq!(follower.snapshot(), before);
+}

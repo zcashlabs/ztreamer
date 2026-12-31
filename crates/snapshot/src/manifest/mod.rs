@@ -5,9 +5,9 @@
 //!   "network": "Mainnet",
 //!   "genesis_hash": "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08",
 //!   "sealed_through": 1785999,
-//!   "manifest_version": 1,
+//!   "manifest_version": 2,
 //!   "entries": [{
-//!     "range_version": 1,
+//!     "range_version": 3,
 //!     "start_height": 1785000, "end_height": 1785999,
 //!     "end_hash": "<32 bytes hex, display order>",
 //!     "end_tree_sizes": { "sapling": 61231877, "orchard": 0, "ironwood": 0 },
