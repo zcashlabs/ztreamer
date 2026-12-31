@@ -33,7 +33,7 @@ zakura-state = { git = "https://github.com/zakura-core/zakura.git", rev = "16478
 zakura-test = { git = "https://github.com/zakura-core/zakura.git", rev = "16478335eb78bb4ff90215248471ef2a008239f8" }
 zakurad = { package = "zakura", git = "https://github.com/zakura-core/zakura.git", rev = "16478335eb78bb4ff90215248471ef2a008239f8", default-features = false }
 zakura-node-services = { git = "https://github.com/zakura-core/zakura.git", rev = "16478335eb78bb4ff90215248471ef2a008239f8" }
-incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
+incrementalmerkletree = { version = "0.9.2", features = ["legacy-api"] }
 orchard = { version = "=8.0.0-alpha.10", package = "zakura-orchard", default-features = false }
 sapling-crypto = { version = "=8.0.0-alpha.10", package = "zakura-sapling-crypto" }
 pasta_curves = { version = "=8.0.0-alpha.10", package = "zakura-pasta-curves" }
