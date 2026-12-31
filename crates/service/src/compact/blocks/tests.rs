@@ -316,29 +316,32 @@ async fn range_admission_is_shared_and_releases_on_drop() {
                 .expect("dropping a response frees a slot")
                 .unwrap();
             let mut count = 0;
+            // Read one block; an in-flight stream must still hold its permit.
+            admitted.next().await.unwrap().unwrap();
+            count += 1;
+            let mid_flight =
+                open_range_stream(&clone, range_with_pools(0, 0, &pools), nullifiers, mode);
+            tokio::pin!(mid_flight);
+            assert!(
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(mid_flight.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await,
+                "{mode:?}/{label}: in-flight stream must hold its permit"
+            );
             while let Some(block) = admitted.next().await {
                 block.unwrap();
                 count += 1;
             }
             assert_eq!(count, 201, "{mode:?}/{label}");
-            // A drained but undropped stream still holds its permit; dropping it releases the slot.
-            let still_waiting =
-                open_range_stream(&clone, range_with_pools(0, 0, &pools), nullifiers, mode);
-            tokio::pin!(still_waiting);
-            assert!(
-                std::future::poll_fn(|cx| {
-                    std::task::Poll::Ready(
-                        std::future::Future::poll(still_waiting.as_mut(), cx).is_pending(),
-                    )
-                })
-                .await,
-                "{mode:?}/{label}: drained stream must hold its permit until dropped"
-            );
-            drop(admitted);
-            let _next_stream = tokio::time::timeout(Duration::from_secs(1), still_waiting)
+            // Once drained to completion, the idle-guarded driver releases its permit immediately.
+            let _next_stream = tokio::time::timeout(Duration::from_secs(1), mid_flight)
                 .await
-                .expect("dropping a drained response frees a slot")
+                .expect("draining a response frees a slot immediately")
                 .unwrap();
+            drop(admitted);
             drop(streams);
         }
     }
@@ -1900,11 +1903,11 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
     assert!(disabled.range(req.clone(), true).await.is_ok());
 
     // Unary GetBlock does NOT include ironwoodOpaquePayloads even when enabled,
-    // while reporting ironwoodBundleVariant = 1 only when supported.
+    // while reporting the consensus ironwoodBundleVariant = 1 consistently across RPCs.
     let unary_disabled =
         disabled.block(proto::BlockId { height: 1, hash: Vec::new() }, false).await.unwrap();
     assert!(unary_disabled.vtx[0].ironwood_opaque_payloads.is_empty());
-    assert_eq!(unary_disabled.vtx[0].ironwood_bundle_variant, 0);
+    assert_eq!(unary_disabled.vtx[0].ironwood_bundle_variant, 1);
     let unary = enabled.block(proto::BlockId { height: 1, hash: Vec::new() }, false).await.unwrap();
     assert!(unary.vtx[0].ironwood_opaque_payloads.is_empty());
     assert_eq!(unary.vtx[0].ironwood_bundle_variant, 1);
@@ -1915,10 +1918,29 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
         EncodedRangeFrames::Frames(_)
     ));
 
-    // Enabled GetBlockRange with [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] falls back cleanly and
-    // serves both durable (height 1) and volatile (height 3) fixed-width (4, 1) payloads.
+    // Enabled GetBlockRange with [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] stays on the pre-framed
+    // fast path (zero-decode wire splicing) and serves both durable (height 1) and volatile
+    // (height 3) fixed-width (4, 1) payloads.
+    let framed_blocks =
+        match enabled.encoded_range_frames(Request::new(req.clone()), false).await.unwrap() {
+            EncodedRangeFrames::Frames(response) => {
+                let mut frames = response.into_inner();
+                let mut decoded = Vec::new();
+                while let Some(frame) = frames.next().await {
+                    decoded.extend(decode_frame_blocks(&frame.unwrap()));
+                }
+                decoded
+            }
+            EncodedRangeFrames::Fallback(_) => {
+                panic!(
+                    "payload range without transparent overlay must stay on pre-framed fast path"
+                )
+            }
+        };
+    let mut transparent_plus_payloads = req.clone();
+    transparent_plus_payloads.pool_types.push(proto::PoolType::Transparent as i32);
     assert!(matches!(
-        enabled.encoded_range_frames(Request::new(req.clone()), false).await.unwrap(),
+        enabled.encoded_range_frames(Request::new(transparent_plus_payloads), false).await.unwrap(),
         EncodedRangeFrames::Fallback(_)
     ));
     let mut stream = enabled.range(req, false).await.unwrap();
@@ -1926,6 +1948,7 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
     while let Some(item) = stream.next().await {
         got.push(item.unwrap());
     }
+    assert_eq!(framed_blocks, got);
     assert_eq!(got.len(), 4);
     assert!(got.iter().all(|block| block.ironwood_opaque_payloads_included));
     assert!(got[0].vtx.is_empty());
@@ -2062,4 +2085,108 @@ async fn missing_variant_1_payload_row_fails_range_stream() {
     let mut stream = enabled.range(req, false).await.unwrap();
     let err = stream.next().await.unwrap().unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(stream.next().await.is_none(), "error must latch the range stream closed");
+}
+
+#[tokio::test]
+async fn stalled_range_stream_releases_permit_on_idle_timeout() {
+    let ctx = EphemeralService::sealed_through(200).await;
+    let service = ctx
+        .service
+        .with_max_concurrent_ranges(NonZeroUsize::new(1))
+        .with_range_stream_idle_timeout(Duration::from_millis(80));
+
+    // Case 1: Client opens a pre-framed range stream and never polls it.
+    let mut never_polled =
+        match service.encoded_range_frames(Request::new(range(0, 200)), false).await.unwrap() {
+            EncodedRangeFrames::Frames(response) => response.into_inner(),
+            EncodedRangeFrames::Fallback(_) => panic!("expected pre-framed stream"),
+        };
+    let mut replacement =
+        tokio::time::timeout(Duration::from_secs(2), service.encoded_range(range(0, 200), false))
+            .await
+            .expect("idle timeout must release range permit when stream is never polled")
+            .unwrap();
+    let err = never_polled.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Case 2: Client reads one block and then stalls without reading the rest.
+    let _first = replacement.next().await.unwrap().unwrap();
+    let third =
+        tokio::time::timeout(Duration::from_secs(2), service.encoded_range(range(0, 200), false))
+            .await
+            .expect("idle timeout must release range permit when client stalls mid-stream")
+            .unwrap();
+    let err = replacement.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(third);
+}
+
+#[tokio::test]
+async fn payload_range_frames_yield_bounded_frames_instead_of_full_64_block_chunk() {
+    use ztreamer_chain::{
+        test_utils::parsed,
+        types::{
+            CompactShieldedAction, CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+            IronwoodTxPayloads,
+        },
+    };
+
+    let ctx = EphemeralService::empty().await;
+    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
+    let action = CompactShieldedAction {
+        nullifier: [1; 32],
+        commitment: [2; 32],
+        ephemeral_key: [3; 32],
+        ephemeral_key_shifted: None,
+        ciphertext: [4; 52],
+    };
+    let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 8 << 20).unwrap();
+    // 16 blocks, each carrying 10 outputs * 1,690 B (~17 KB) = ~272 KB total.
+    for h in 0..16u32 {
+        let tx = CompactTransaction {
+            index: 1,
+            txid: zakura_chain::transaction::Hash([h as u8; 32]),
+            fee: 0,
+            orchard_spend_nullifiers: Vec::new(),
+            ironwood_spend_nullifiers: Vec::new(),
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood_actions: vec![action; 10],
+            ironwood_bundle_variant: 1,
+        };
+        let mut block = parsed(ztreamer_chain::test_utils::record(h, vec![tx]));
+        block.ironwood_additions = 10;
+        block.ironwood_payloads = vec![IronwoodTxPayloads {
+            tx_index: 1,
+            action_count: 10,
+            payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+            raw_bytes: vec![h as u8; 10 * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+        }];
+        builder.push(block).unwrap();
+    }
+    let batch = builder.build_batch(Some(15), None, 8 << 20).unwrap().unwrap();
+    let state = ctx.index.write(batch).unwrap();
+    ctx.follower.publish_head_with_payloads(state, Vec::new(), Vec::new()).unwrap();
+
+    let mut req = range(0, 15);
+    req.pool_types =
+        vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
+    let mut frames = match enabled.encoded_range_frames(Request::new(req), false).await.unwrap() {
+        EncodedRangeFrames::Frames(response) => response.into_inner(),
+        EncodedRangeFrames::Fallback(_) => panic!("expected pre-framed payload stream"),
+    };
+    let mut frame_count = 0usize;
+    let mut max_frame_bytes = 0usize;
+    while let Some(frame) = frames.next().await {
+        let frame = frame.unwrap();
+        frame_count += 1;
+        max_frame_bytes = max_frame_bytes.max(frame.as_bytes().len());
+    }
+    assert!(frame_count >= 8, "expected incremental ~32 KiB frames, got {frame_count}");
+    assert!(
+        max_frame_bytes < 64 * 1024,
+        "frame buffered {max_frame_bytes} bytes instead of yielding at ~32 KiB"
+    );
 }

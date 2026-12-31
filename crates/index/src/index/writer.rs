@@ -161,6 +161,9 @@ impl<'env> IndexWriter<'env> {
         if ancestor.height > old_tip.height {
             return Err(IndexError::Replacement { height: ancestor.height });
         }
+        if ironwood_payloads.iter().any(|block| block.height <= ancestor.height) {
+            return Err(IndexError::Continuity { height: ancestor.height });
+        }
         self.truncate_trees(ancestor.height, ancestor_record.end_tree_sizes)?;
         (delete_start..=old_tip.height).try_for_each(|height| self.delete_mutable_block(height))?;
         self.tables.ironwood_payloads.delete_above(&mut self.txn, ancestor.height)?;
@@ -219,6 +222,9 @@ impl<'env> IndexWriter<'env> {
         canonical.extend(replacement);
 
         self.truncate_trees(common_ancestor.height, common.end_tree_sizes)?;
+        if ironwood_payloads.iter().any(|block| block.height <= common_ancestor.height) {
+            return Err(IndexError::Continuity { height: common_ancestor.height });
+        }
         // Do all deletes before the first put: `canonical` shares its prefix hashes
         // with `old_records`.
         old_records.iter().try_for_each(|record| self.delete_block(record))?;

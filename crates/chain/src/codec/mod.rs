@@ -3,7 +3,8 @@
 mod ironwood_payloads;
 
 pub use ironwood_payloads::{
-    decode_ironwood_payloads, encode_ironwood_payloads, ironwood_payloads_encoded_size,
+    decode_ironwood_payloads, decode_ironwood_payloads_borrowed, encode_ironwood_payloads,
+    ironwood_payloads_encoded_size,
 };
 
 use std::fmt;

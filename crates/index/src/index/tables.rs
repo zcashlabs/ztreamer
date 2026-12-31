@@ -519,6 +519,14 @@ impl HashIndex {
 pub(crate) struct IronwoodPayloads(HeightDb);
 
 impl IronwoodPayloads {
+    pub(crate) fn get_raw<'txn>(
+        &self,
+        txn: &'txn RoTxn<'txn>,
+        height: u32,
+    ) -> Result<Option<&'txn [u8]>, IndexError> {
+        Ok(self.0.get(txn, &height)?)
+    }
+
     pub(crate) fn get(
         &self,
         txn: &RoTxn<'_>,

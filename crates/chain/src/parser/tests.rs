@@ -727,15 +727,7 @@ fn single_pass_raw_and_zakura_parsers_match_reference_across_versions() {
         );
 
         let direct = parse_zakura_block(&decoded, height).unwrap();
-        assert!(
-            !direct.ironwood_payloads_complete,
-            "{name}: zakura parse must not claim payload completeness"
-        );
-        assert_eq!(
-            ParsedCompactBlock { ironwood_payloads_complete: true, ..direct },
-            expected_parsed,
-            "{name}: parse_zakura_block mismatch"
-        );
+        assert_eq!(direct, expected_parsed, "{name}: parse_zakura_block mismatch");
     }
 }
 
@@ -783,17 +775,7 @@ fn all_zakura_vector_blocks_match_reference_parsers() {
         assert_eq!(single_pass.transaction_count, decoded.transactions.len());
 
         let direct = parse_zakura_block(&decoded, height.0).unwrap();
-        assert!(
-            !direct.ironwood_payloads_complete,
-            "height {}: zakura parse must not claim payload completeness",
-            height.0
-        );
-        assert_eq!(
-            ParsedCompactBlock { ironwood_payloads_complete: true, ..direct },
-            expected_parsed,
-            "height {}: zakura parse mismatch",
-            height.0
-        );
+        assert_eq!(direct, expected_parsed, "height {}: zakura parse mismatch", height.0);
     }
 
     assert!(tested_blocks > 50, "expected full zakura vector corpus, got {tested_blocks}");

@@ -1150,6 +1150,118 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     assert!(excluded.is_empty());
 }
 
+#[test]
+fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollback() {
+    use ztreamer_chain::types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloadsRef};
+
+    let mut record = every_pool_record();
+    record.transactions[0].index = 1;
+    record.transactions[0].ironwood_actions = vec![action(12), action(13)];
+    record.transactions[0].ironwood_bundle_variant = 1;
+    let v0_tx = CompactTransaction {
+        index: 3,
+        txid: transaction::Hash([0x33; 32]),
+        fee: 1_000,
+        orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood_actions: vec![action(14)],
+        ironwood_bundle_variant: 0,
+    };
+    record.transactions.push(v0_tx);
+
+    let encoded_block = record.to_proto().encode_to_vec();
+    let p0 = vec![0xaa; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
+    let p1 = vec![0xbb; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
+    let mut raw = Vec::with_capacity(2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+    raw.extend_from_slice(&p0);
+    raw.extend_from_slice(&p1);
+    let good = IronwoodTxPayloadsRef {
+        tx_index: 1,
+        action_count: 2,
+        payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+        raw_bytes: &raw,
+    };
+
+    // Byte-for-byte Prost parity for both `[IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS]` and
+    // `[IRONWOOD_OPAQUE_PAYLOADS]`-only selections (field 14 emitted before field 15).
+    for pool_types in [
+        vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
+        vec![proto::PoolType::IronwoodOpaquePayloads as i32],
+    ] {
+        let pools = PoolSelection::from_range_request(&pool_types, false, false, true).unwrap();
+        let mut expected_block = record.to_proto();
+        expected_block.vtx[0].ironwood_opaque_payloads = vec![p0.clone(), p1.clone()];
+        let mut expected_block = project_block(expected_block, pools, false);
+        expected_block.ironwood_opaque_payloads_included = true;
+
+        let mut projector = WireProjector::new(pools, false);
+        let mut out = Vec::new();
+        projector
+            .project_into_with_ironwood_payloads(record.height, &encoded_block, &[good], &mut out)
+            .unwrap();
+        assert_eq!(out, expected_block.encode_to_vec());
+    }
+
+    // All error paths must fail with `INTERNAL` and restore a non-empty `out` buffer cleanly.
+    let pools = PoolSelection::from_range_request(
+        &[proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut projector = WireProjector::new(pools, false);
+    let prefix = b"retained-prefix".to_vec();
+    let bad_cases: Vec<(&str, Vec<IronwoodTxPayloadsRef<'_>>)> = vec![
+        ("missing variant-1 row", vec![]),
+        (
+            "unexpected row for variant-0 tx",
+            vec![
+                good,
+                IronwoodTxPayloadsRef {
+                    tx_index: 3,
+                    action_count: 1,
+                    payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+                    raw_bytes: &p0,
+                },
+            ],
+        ),
+        (
+            "action count mismatch",
+            vec![IronwoodTxPayloadsRef {
+                tx_index: 1,
+                action_count: 1,
+                payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+                raw_bytes: &p0,
+            }],
+        ),
+        (
+            "trailing unmatched row",
+            vec![
+                good,
+                IronwoodTxPayloadsRef {
+                    tx_index: 99,
+                    action_count: 1,
+                    payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+                    raw_bytes: &p0,
+                },
+            ],
+        ),
+        ("non-increasing tx_index", vec![good, good]),
+    ];
+    for (label, entries) in bad_cases {
+        let mut out = prefix.clone();
+        let err = projector
+            .project_into_with_ironwood_payloads(record.height, &encoded_block, &entries, &mut out)
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{label}");
+        assert_eq!(out, prefix, "{label}: output buffer must roll back on error");
+    }
+}
+
 fn every_pool_record() -> CompactBlockRecord {
     CompactBlockRecord {
         height: 7,

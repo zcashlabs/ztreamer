@@ -25,7 +25,23 @@ mod follower;
 mod serving;
 
 pub use follower::{HeadFollower, HeadFollowerConfig, HeadFollowerError};
-pub use serving::{Readiness, RecoveryActive, ServingSnapshot, SnapshotError};
+pub use serving::{
+    Readiness, RecoveryActive, ServingSnapshot, SnapshotError, VolatileHead, VolatileSlice,
+};
+
+/// Outcome of reconciling the canonical head against the index and current volatile head.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HeadSyncOutcome {
+    /// The canonical source tip matches the current visible tip; no blocks or payloads changed.
+    Unchanged(IndexState),
+    /// Durable state and/or volatile head changed.
+    Updated {
+        /// Index state after durable writes, if any.
+        state: IndexState,
+        /// Connected volatile head blocks and `(4, 1)` Ironwood payloads above the durable tip.
+        volatile: VolatileHead,
+    },
+}
 
 /// The canonical-head operations Ztreamer needs from Zakura.
 ///
@@ -222,37 +238,37 @@ pub async fn poll_canonical_head(
     Ok(CanonicalSuffix { retained, blocks })
 }
 
-/// Reconciles the canonical head and atomically replaces an ordinary reorg suffix. When the
-/// tip of the source did not change, it returns at once. If it changed, the work is in a
-/// `head.reconcile` span.
+/// Legacy wrapper around [`sync_head_outcome`] that discards Ironwood opaque payload state and
+/// clones `current_head` when the tip is unchanged. Production callers should use
+/// [`sync_head_outcome`] or [`HeadFollower::sync_head`].
 pub async fn sync_head_once(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
-    sync_head_once_with_payloads(index, source, current_head, &[], false, config)
-        .await
-        .map(|(state, head, _, _)| (state, head))
+    match sync_head_outcome(index, source, current_head, &[], false, config).await? {
+        HeadSyncOutcome::Unchanged(state) => Ok((state, current_head.to_vec())),
+        HeadSyncOutcome::Updated { state, volatile } => Ok((state, volatile.blocks)),
+    }
 }
 
-/// Same as [`sync_head_once`], carrying uncompressed `(4, 1)` Ironwood payloads for volatile
-/// head blocks and writing durable payloads atomically with the index.
-pub async fn sync_head_once_with_payloads(
+/// Reconciles the canonical head, returning [`HeadSyncOutcome::Unchanged`] without cloning the
+/// volatile head or its payloads when the source tip has not changed.
+pub async fn sync_head_outcome(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     current_head: &[CompactBlockRecord],
     current_payloads: &[IronwoodBlockPayloads],
     current_complete: bool,
     config: PipelineConfig,
-) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
-{
+) -> Result<HeadSyncOutcome, HeadSyncError> {
     let state = index.state()?;
     let old_tip = current_head.last().map(|block| BlockId::new(block.height, block.hash));
     if let Some(old_tip) = old_tip
         && source.tip().await? == Some(old_tip)
     {
-        return Ok((state, current_head.to_vec(), current_payloads.to_vec(), current_complete));
+        return Ok(HeadSyncOutcome::Unchanged(state));
     }
     let span = tracing::info_span!(
         "head.reconcile",
@@ -264,12 +280,12 @@ pub async fn sync_head_once_with_payloads(
         otel.status_description = Empty,
     );
     let reconcile = async {
-        match old_tip {
+        let (state, volatile) = match old_tip {
             None => match sync_extension_once(index, source, state, config).await {
                 Err(HeadSyncError::Head(HeadError::Anchor { height })) => {
-                    Err(HeadSyncError::DeepReorg { height })
+                    return Err(HeadSyncError::DeepReorg { height });
                 }
-                result => result,
+                result => result?,
             },
             Some(old_tip) => {
                 replace_suffix(
@@ -281,9 +297,10 @@ pub async fn sync_head_once_with_payloads(
                     config,
                     old_tip.height,
                 )
-                .await
+                .await?
             }
-        }
+        };
+        Ok(HeadSyncOutcome::Updated { state, volatile })
     };
     let result = reconcile.instrument(span.clone()).await;
     if let Err(error) = &result {
@@ -303,8 +320,7 @@ async fn replace_suffix(
     current_complete: bool,
     config: PipelineConfig,
     old_visible_tip: u32,
-) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
-{
+) -> Result<(IndexState, VolatileHead), HeadSyncError> {
     let mut state = index.state()?;
     let anchor_height = old_visible_tip.checked_sub(SEAL_DEPTH);
     let anchor_record = anchor_height
@@ -406,7 +422,14 @@ async fn replace_suffix(
     let new_in_volatile = volatile.iter().any(|block| block.height > common.height);
     let volatile_complete =
         (!retained_in_volatile || current_complete) && (!new_in_volatile || new_complete);
-    Ok((state, volatile, volatile_payloads, volatile_complete))
+    Ok((
+        state,
+        VolatileHead {
+            blocks: volatile,
+            ironwood_payloads: volatile_payloads,
+            ironwood_payloads_complete: volatile_complete,
+        },
+    ))
 }
 
 /// Finds the common ancestor and atomically publishes a fully staged deep-reorg generation.
@@ -416,21 +439,19 @@ pub async fn recover_deep_reorg(
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
-    recover_deep_reorg_with_payloads(index, source, current_head, &[], config)
+    recover_deep_reorg_outcome(index, source, current_head, config)
         .await
-        .map(|(state, head, _, _)| (state, head))
+        .map(|(state, volatile)| (state, volatile.blocks))
 }
 
-/// Same as [`recover_deep_reorg`], carrying uncompressed `(4, 1)` Ironwood payloads cleanly
-/// across deep reorg recovery.
-pub async fn recover_deep_reorg_with_payloads(
+/// Same as [`recover_deep_reorg`], returning the connected [`VolatileHead`] with uncompressed
+/// `(4, 1)` Ironwood payloads cleanly across deep reorg recovery.
+pub async fn recover_deep_reorg_outcome(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     current_head: &[CompactBlockRecord],
-    _current_payloads: &[IronwoodBlockPayloads],
     config: PipelineConfig,
-) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
-{
+) -> Result<(IndexState, VolatileHead), HeadSyncError> {
     let state = index.state()?;
     let old_visible_tip = current_head
         .last()
@@ -490,9 +511,14 @@ pub async fn recover_deep_reorg_with_payloads(
         state.durable_tip().expect("deep recovery retains its common ancestor").height;
     Ok((
         state,
-        canonical.into_iter().filter(|block| block.height > durable_tip).collect(),
-        canonical_payloads.into_iter().filter(|block| block.height > durable_tip).collect(),
-        canonical_complete,
+        VolatileHead {
+            blocks: canonical.into_iter().filter(|block| block.height > durable_tip).collect(),
+            ironwood_payloads: canonical_payloads
+                .into_iter()
+                .filter(|block| block.height > durable_tip)
+                .collect(),
+            ironwood_payloads_complete: canonical_complete,
+        },
     ))
 }
 
@@ -501,13 +527,19 @@ async fn sync_extension_once(
     source: &mut impl CanonicalBlockSource,
     mut state: IndexState,
     config: PipelineConfig,
-) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
-{
+) -> Result<(IndexState, VolatileHead), HeadSyncError> {
     let start = state.next_height().ok_or(IngestError::Overflow)?;
     let previous_hash = state.durable_tip().map_or(GENESIS_PREVIOUS_BLOCK_HASH, |tip| tip.hash);
     let prepared = poll_canonical_head(source, start, previous_hash, &[]).await?.blocks;
     let Some(visible_tip) = prepared.last().map(|block| block.height) else {
-        return Ok((state, Vec::new(), Vec::new(), true));
+        return Ok((
+            state,
+            VolatileHead {
+                blocks: Vec::new(),
+                ironwood_payloads: Vec::new(),
+                ironwood_payloads_complete: true,
+            },
+        ));
     };
     let durable_through = visible_tip.checked_sub(PERSIST_DEPTH);
     let seal_through = visible_tip.checked_sub(SEAL_DEPTH);
@@ -524,7 +556,14 @@ async fn sync_extension_once(
 
     let (volatile, volatile_payloads, volatile_complete) =
         builder.drain_records_with_payloads(visible_tip, config.max_batch_bytes)?;
-    Ok((state, volatile, volatile_payloads, volatile_complete))
+    Ok((
+        state,
+        VolatileHead {
+            blocks: volatile,
+            ironwood_payloads: volatile_payloads,
+            ironwood_payloads_complete: volatile_complete,
+        },
+    ))
 }
 
 fn current_payloads_at(

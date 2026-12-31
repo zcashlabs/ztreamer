@@ -13,7 +13,7 @@ use zakura_chain::{
 };
 use ztreamer_chain::{
     parser::parse_transaction_with_payloads,
-    types::{CompactShieldedAction, CompactTransaction, IronwoodTxPayloads},
+    types::{CompactShieldedAction, CompactTransaction},
 };
 use ztreamer_protocol::proto;
 
@@ -180,66 +180,6 @@ impl PoolSelection {
     }
 }
 
-/// Attaches decoded `(4, 1)` `IronwoodJoinSplit` opaque payloads onto matching `CompactTx` entries
-/// by `tx_index`, verifying complete consumption, strictly increasing indices, variant match,
-/// action-count equality, and exact `IRONWOOD_OPAQUE_PAYLOAD_BYTES` entry sizing.
-pub(crate) fn attach_ironwood_payloads(
-    block: &mut proto::CompactBlock,
-    payloads: &[IronwoodTxPayloads],
-) -> Result<(), Status> {
-    let mut prev_index: Option<u64> = None;
-    for entry in payloads {
-        if prev_index.is_some_and(|prev| entry.tx_index <= prev) {
-            return Err(Status::internal(format!(
-                "block {}: ironwood_payloads tx_index {} is not strictly increasing",
-                block.height, entry.tx_index
-            )));
-        }
-        prev_index = Some(entry.tx_index);
-    }
-    let mut next = 0usize;
-    for tx in &mut block.vtx {
-        let entry = payloads.get(next).filter(|entry| entry.tx_index == tx.index);
-        if tx.ironwood_bundle_variant == 1 {
-            let entry = entry.ok_or_else(|| {
-                Status::internal(format!(
-                    "block {} tx {}: missing ironwood_payloads row for variant-1 bundle",
-                    block.height, tx.index
-                ))
-            })?;
-            if entry.action_count as usize != tx.ironwood_actions.len() {
-                return Err(Status::internal(format!(
-                    "block {} tx {}: ironwood payload action_count {} != ironwoodActions len {}",
-                    block.height,
-                    tx.index,
-                    entry.action_count,
-                    tx.ironwood_actions.len()
-                )));
-            }
-            tx.ironwood_opaque_payloads = entry.try_to_vec_of_bytes().map_err(|error| {
-                Status::internal(format!(
-                    "block {} tx {}: corrupt ironwood payload entry: {error}",
-                    block.height, tx.index
-                ))
-            })?;
-            next += 1;
-        } else if entry.is_some() {
-            return Err(Status::internal(format!(
-                "block {} tx {}: unexpected ironwood_payloads row for variant {}",
-                block.height, tx.index, tx.ironwood_bundle_variant
-            )));
-        }
-    }
-    if next != payloads.len() {
-        return Err(Status::internal(format!(
-            "block {}: {} unmatched ironwood_payloads row(s)",
-            block.height,
-            payloads.len() - next
-        )));
-    }
-    Ok(())
-}
-
 /// Project in place: discarded pools need no second record/object graph.
 pub(crate) fn project_block(
     mut block: proto::CompactBlock,
@@ -298,22 +238,6 @@ pub(crate) fn compact_mempool_txs(
     pools: PoolSelection,
     exclude_txid_suffixes: &[Vec<u8>],
 ) -> Result<Vec<proto::CompactTx>, Status> {
-    compact_mempool_tx_bytes(transactions, pools, exclude_txid_suffixes)
-}
-
-pub(crate) fn compact_mempool_tx_slices(
-    transactions: &[(&[u8], transaction::Hash)],
-    pools: PoolSelection,
-    exclude_txid_suffixes: &[Vec<u8>],
-) -> Result<Vec<proto::CompactTx>, Status> {
-    compact_mempool_tx_bytes(transactions, pools, exclude_txid_suffixes)
-}
-
-fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
-    transactions: &[(B, transaction::Hash)],
-    pools: PoolSelection,
-    exclude_txid_suffixes: &[Vec<u8>],
-) -> Result<Vec<proto::CompactTx>, Status> {
     let excluded =
         excluded_txids(transactions.iter().map(|(_, txid)| *txid), exclude_txid_suffixes);
     let mut compact = Vec::with_capacity(transactions.len().saturating_sub(excluded.len()));
@@ -321,59 +245,65 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
         if excluded.contains(txid) {
             continue;
         }
-        let bytes = bytes.as_ref();
-        let (parsed, ironwood_payloads) = parse_transaction_with_payloads(bytes, *txid, 0)
-            .map_err(|error| {
-                Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
-            })?;
-        let mut compact_tx = convert_transaction(&parsed, pools);
-        if pools.ironwood_opaque_payloads
-            && let Some(payloads) = ironwood_payloads
-        {
-            let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
-                txid: txid.0.to_vec(),
-                fee: parsed.fee,
-                ironwood_bundle_variant: parsed.ironwood_bundle_variant,
-                ..Default::default()
-            });
-            compact_tx.ironwood_opaque_payloads =
-                payloads.try_to_vec_of_bytes().map_err(|error| {
-                    Status::internal(format!(
-                        "mempool tx {txid} has invalid opaque payload: {error}"
-                    ))
-                })?;
-            compact_tx.ironwood_bundle_variant = parsed.ironwood_bundle_variant;
-        }
-        if pools.needs_transparent() {
-            let transaction = transaction::Transaction::zcash_deserialize(bytes)
-                .map_err(|error| Status::internal(error.to_string()))?;
-            let (vin, vout) = if pools.transparent {
-                legacy_transparent_io(&transaction)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let (pq_vin, pq_vout) = if pools.pq_transparent {
-                pq_transparent_io(&transaction)?
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            if !vin.is_empty() || !vout.is_empty() || !pq_vin.is_empty() || !pq_vout.is_empty() {
-                let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
-                    txid: txid.0.to_vec(),
-                    fee: parsed.fee,
-                    ..Default::default()
-                });
-                compact_tx.vin = vin;
-                compact_tx.vout = vout;
-                compact_tx.pq_vin = pq_vin;
-                compact_tx.pq_vout = pq_vout;
-            }
-        }
-        if let Some(transaction) = compact_tx {
-            compact.push(transaction);
+        if let Some(tx) = compact_one_mempool_tx(bytes, *txid, pools)? {
+            compact.push(tx);
         }
     }
     Ok(compact)
+}
+
+/// Projects one raw mempool transaction into a [`proto::CompactTx`] for `pools`, returning `None`
+/// when the transaction carries no data for the selected pools.
+pub(crate) fn compact_one_mempool_tx(
+    bytes: &[u8],
+    txid: transaction::Hash,
+    pools: PoolSelection,
+) -> Result<Option<proto::CompactTx>, Status> {
+    let (parsed, ironwood_payloads) =
+        parse_transaction_with_payloads(bytes, txid, 0).map_err(|error| {
+            Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
+        })?;
+    let mut compact_tx = convert_transaction(&parsed, pools);
+    if pools.ironwood_opaque_payloads
+        && let Some(payloads) = ironwood_payloads
+    {
+        let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
+            txid: txid.0.to_vec(),
+            fee: parsed.fee,
+            ironwood_bundle_variant: parsed.ironwood_bundle_variant,
+            ..Default::default()
+        });
+        compact_tx.ironwood_opaque_payloads = payloads.try_to_vec_of_bytes().map_err(|error| {
+            Status::internal(format!("mempool tx {txid} has invalid opaque payload: {error}"))
+        })?;
+        compact_tx.ironwood_bundle_variant = parsed.ironwood_bundle_variant;
+    }
+    if pools.needs_transparent() {
+        let transaction = transaction::Transaction::zcash_deserialize(bytes)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let (vin, vout) = if pools.transparent {
+            legacy_transparent_io(&transaction)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (pq_vin, pq_vout) = if pools.pq_transparent {
+            pq_transparent_io(&transaction)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if !vin.is_empty() || !vout.is_empty() || !pq_vin.is_empty() || !pq_vout.is_empty() {
+            let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
+                txid: txid.0.to_vec(),
+                fee: parsed.fee,
+                ..Default::default()
+            });
+            compact_tx.vin = vin;
+            compact_tx.vout = vout;
+            compact_tx.pq_vin = pq_vin;
+            compact_tx.pq_vout = pq_vout;
+        }
+    }
+    Ok(compact_tx)
 }
 
 pub(crate) fn excluded_txids(

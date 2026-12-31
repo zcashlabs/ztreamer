@@ -573,6 +573,33 @@ impl Index {
             seal_through,
         )
     }
+
+    /// Initializes the `ironwood_payloads_through` watermark to the current durable tip when the
+    /// watermark is absent and every durable block lies strictly below `nu9_activation`.
+    ///
+    /// Pre-NU9 blocks cannot carry v7 `(4, 1)` `IronwoodJoinSplit` bundles by consensus, so an
+    /// imported pre-NU9 snapshot or pre-existing pre-NU9 index can seamlessly advance payload
+    /// coverage as the chain crosses `nu9_activation`. Returns `Ok(true)` if the watermark was
+    /// initialized, or `Ok(false)` when no change was needed or the durable tip is already at or
+    /// above `nu9_activation`.
+    pub fn seed_pre_nu9_ironwood_payloads_coverage(
+        &self,
+        nu9_activation: u32,
+    ) -> Result<bool, IndexError> {
+        let mut txn = self.env.write_txn()?;
+        let state = self.tables.metadata.get_state(&txn)?;
+        let Some(tip) = state.durable_tip else {
+            return Ok(false);
+        };
+        if tip.height >= nu9_activation
+            || self.tables.metadata.get_ironwood_payloads_through(&txn)?.is_some()
+        {
+            return Ok(false);
+        }
+        self.tables.metadata.put_ironwood_payloads_through(&mut txn, Some(tip.height))?;
+        txn.commit()?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

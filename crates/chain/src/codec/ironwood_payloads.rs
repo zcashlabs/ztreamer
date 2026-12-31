@@ -15,7 +15,7 @@
 
 use crate::{
     codec::{CodecError, MAX_RECORD_BYTES, Reader},
-    types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads},
+    types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads, IronwoodTxPayloadsRef},
 };
 
 /// Returns the encoded byte size of `entries` for `ironwood_payloads`, or `0` when empty.
@@ -86,8 +86,11 @@ pub fn encode_ironwood_payloads(entries: &[IronwoodTxPayloads]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Decodes one block's uncompressed `ironwood_payloads` row.
-pub fn decode_ironwood_payloads(bytes: &[u8]) -> Result<Vec<IronwoodTxPayloads>, CodecError> {
+/// Decodes one block's uncompressed `ironwood_payloads` row into borrowed slices without copying
+/// payload bytes.
+pub fn decode_ironwood_payloads_borrowed(
+    bytes: &[u8],
+) -> Result<Vec<IronwoodTxPayloadsRef<'_>>, CodecError> {
     const MIN_ENTRY_BYTES: usize =
         size_of::<u64>() + size_of::<u32>() + size_of::<u16>() + IRONWOOD_OPAQUE_PAYLOAD_BYTES;
 
@@ -115,9 +118,24 @@ pub fn decode_ironwood_payloads(bytes: &[u8]) -> Result<Vec<IronwoodTxPayloads>,
         let byte_len = (action_count as usize)
             .checked_mul(usize::from(payload_len))
             .ok_or(CodecError::Length)?;
-        let raw_bytes = reader.take(byte_len)?.to_vec();
-        entries.push(IronwoodTxPayloads { tx_index, action_count, payload_len, raw_bytes });
+        let raw_bytes = reader.take(byte_len)?;
+        entries.push(IronwoodTxPayloadsRef { tx_index, action_count, payload_len, raw_bytes });
     }
     reader.finish()?;
     Ok(entries)
+}
+
+/// Decodes one block's uncompressed `ironwood_payloads` row into owned entries.
+pub fn decode_ironwood_payloads(bytes: &[u8]) -> Result<Vec<IronwoodTxPayloads>, CodecError> {
+    decode_ironwood_payloads_borrowed(bytes).map(|entries| {
+        entries
+            .into_iter()
+            .map(|entry| IronwoodTxPayloads {
+                tx_index: entry.tx_index,
+                action_count: entry.action_count,
+                payload_len: entry.payload_len,
+                raw_bytes: entry.raw_bytes.to_vec(),
+            })
+            .collect()
+    })
 }

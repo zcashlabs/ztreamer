@@ -37,7 +37,31 @@ pub struct IronwoodTxPayloads {
     pub raw_bytes: Vec<u8>,
 }
 
+/// Borrowed view of one v7 `(4, 1)` `IronwoodJoinSplit` transaction's opaque payloads, referencing
+/// either an LMDB slice or an in-memory [`IronwoodTxPayloads`] without copying payload bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IronwoodTxPayloadsRef<'a> {
+    /// Transaction index within the block (`CompactTx.index`).
+    pub tx_index: u64,
+    /// Number of outputs (and payload entries) in the `(4, 1)` bundle.
+    pub action_count: u32,
+    /// Fixed per-output payload length (`IRONWOOD_OPAQUE_PAYLOAD_BYTES`).
+    pub payload_len: u16,
+    /// Concatenated `action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` raw payload bytes.
+    pub raw_bytes: &'a [u8],
+}
+
 impl IronwoodTxPayloads {
+    /// Borrows this entry without copying its payload bytes.
+    pub fn as_ref(&self) -> IronwoodTxPayloadsRef<'_> {
+        IronwoodTxPayloadsRef {
+            tx_index: self.tx_index,
+            action_count: self.action_count,
+            payload_len: self.payload_len,
+            raw_bytes: &self.raw_bytes,
+        }
+    }
+
     /// Expands this compact representation into `action_count` fixed-size per-output vectors,
     /// validating that `payload_len == IRONWOOD_OPAQUE_PAYLOAD_BYTES` and
     /// `raw_bytes.len() == action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` without silent truncation.
@@ -237,7 +261,7 @@ pub struct ParsedCompactBlock {
     /// block. Empty for pre-NU9 blocks and variant-0 Ironwood bundles.
     pub ironwood_payloads: Vec<IronwoodTxPayloads>,
     /// `true` iff this block was parsed by a source that extracts all `(4, 1)` Ironwood opaque
-    /// payloads (`false` for decoded `zakura-chain` blocks).
+    /// payloads.
     pub ironwood_payloads_complete: bool,
 }
 

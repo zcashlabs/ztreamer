@@ -164,8 +164,8 @@ struct DaemonArgs {
 
     /// Serve CompactTx.ironwoodOpaquePayloads from the uncompressed ironwood_payloads LMDB table
     /// or volatile head in GetBlockRange and GetMempoolTx, and report
-    /// LightdInfo.ironwoodJoinSplitPayloadSupport = true. Requires --remote-rpc; off by default.
-    #[arg(long, requires = "remote_rpc")]
+    /// LightdInfo.ironwoodJoinSplitPayloadSupport = true. Off by default.
+    #[arg(long)]
     ironwood_payload_support: bool,
 
     /// Exit after historical indexing instead of starting servers and the head follower.
@@ -497,9 +497,13 @@ mod tests {
         let default = DaemonConfig::try_from(Cli::parse_from(["ztreamerd"]).daemon).unwrap();
         assert!(!default.servers.ironwood_payload_support);
 
-        assert!(Cli::try_parse_from(["ztreamerd", "--ironwood-payload-support"]).is_err());
+        let embedded = DaemonConfig::try_from(
+            Cli::parse_from(["ztreamerd", "--ironwood-payload-support"]).daemon,
+        )
+        .unwrap();
+        assert!(embedded.servers.ironwood_payload_support);
 
-        let enabled = DaemonConfig::try_from(
+        let remote = DaemonConfig::try_from(
             Cli::parse_from([
                 "ztreamerd",
                 "--remote-rpc",
@@ -509,7 +513,7 @@ mod tests {
             .daemon,
         )
         .unwrap();
-        assert!(enabled.servers.ironwood_payload_support);
+        assert!(remote.servers.ironwood_payload_support);
     }
 
     #[test]

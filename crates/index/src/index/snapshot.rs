@@ -114,6 +114,12 @@ impl<'index> IndexSnapshot<'index> {
         self.tables.read(&self.txn, self.state, height)
     }
 
+    /// Reads the raw uncompressed `(4, 1)` Ironwood opaque payloads row for `height`, if any,
+    /// without copying payload bytes out of LMDB.
+    pub fn ironwood_payloads_raw(&self, height: u32) -> Result<Option<&[u8]>, IndexError> {
+        self.tables.ironwood_payloads.get_raw(&self.txn, height)
+    }
+
     /// Reads the uncompressed `(4, 1)` Ironwood opaque payloads stored for `height`, if any.
     pub fn ironwood_payloads(
         &self,
@@ -123,7 +129,7 @@ impl<'index> IndexSnapshot<'index> {
     }
 
     /// The last height through which `ironwood_payloads` coverage is verified complete, or
-    /// `None` if coverage is unset (for example after snapshot import or embedded sync).
+    /// `None` if coverage is unset (for example after snapshot import).
     pub fn ironwood_payloads_through(&self) -> Result<Option<u32>, IndexError> {
         self.tables.metadata.get_ironwood_payloads_through(&self.txn)
     }

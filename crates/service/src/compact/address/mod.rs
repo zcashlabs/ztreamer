@@ -13,7 +13,7 @@ use ztreamer_protocol::proto;
 
 use super::{
     CompactService, RpcStream,
-    idle::{eager_idle_guarded_stream, idle_guarded_stream},
+    idle::{StreamTimeouts, eager_idle_guarded_stream, idle_guarded_stream},
     work_limit::{WorkClass, WorkPermit},
 };
 
@@ -60,8 +60,11 @@ impl CompactService {
             return Ok(idle_guarded_stream(
                 stream,
                 permit,
-                idle_timeout,
-                ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+                StreamTimeouts {
+                    idle: idle_timeout,
+                    max_duration: None,
+                    message: ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+                },
             ));
         }
         let tip = self.zakura_tip().await?;
@@ -96,8 +99,11 @@ impl CompactService {
         Ok(eager_idle_guarded_stream(
             inner,
             permit,
-            idle_timeout,
-            ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+            StreamTimeouts {
+                idle: idle_timeout,
+                max_duration: None,
+                message: ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+            },
         ))
     }
 
@@ -163,8 +169,11 @@ impl CompactService {
         Ok(idle_guarded_stream(
             inner,
             permit,
-            self.address_stream_idle_timeout,
-            ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+            StreamTimeouts {
+                idle: self.address_stream_idle_timeout,
+                max_duration: None,
+                message: ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+            },
         ))
     }
 

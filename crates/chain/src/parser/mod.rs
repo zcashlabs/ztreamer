@@ -445,7 +445,7 @@ pub fn parse_zakura_block(
             None,
         )?;
     }
-    transactions.into_block(hash, previous_hash, time, false)
+    transactions.into_block(hash, previous_hash, time, true)
 }
 
 fn compact_action_from_zakura(action: &orchard::Action) -> CompactShieldedAction {

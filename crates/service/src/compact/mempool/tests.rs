@@ -825,3 +825,33 @@ async fn mempool_tx_gates_and_serves_variant_1_ironwood_opaque_payloads() {
     assert!(payload_only[0].ironwood_actions.is_empty());
     assert_eq!(payload_only[0].ironwood_opaque_payloads, combined[0].ironwood_opaque_payloads);
 }
+
+#[tokio::test]
+async fn slow_reading_mempool_tx_stream_releases_permit_at_max_duration() {
+    let backend = CountingMempool::new(vec![sapling_tx(), orchard_tx()]);
+    let (base, _snapshots, _dir) = counting_service(backend);
+    // Idle timeout (200 ms) is longer than max_duration (120 ms): even if the client reads before
+    // the idle timeout, max_duration caps total slot retention.
+    let service = base
+        .with_work_limits(WorkLimits::default().with_mempool(NonZeroUsize::new(1)))
+        .with_mempool_tx_stream_idle_timeout(Duration::from_millis(200))
+        .with_mempool_tx_stream_max_duration(Duration::from_millis(120));
+
+    let mut slow = service.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let first = slow.next().await.unwrap().unwrap();
+    assert!(!first.outputs.is_empty());
+
+    // Without polling the second item until after max_duration, the driver must expire and
+    // release the mempool slot even though the 200 ms idle timer was just reset.
+    let replacement = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.mempool_tx(proto::GetMempoolTxRequest::default()),
+    )
+    .await
+    .expect("max_duration must release mempool permit despite idle-timer reset")
+    .unwrap();
+    let err = slow.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(replacement);
+}
