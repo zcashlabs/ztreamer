@@ -1197,3 +1197,30 @@ fn exact_ironwood_payload_byte_boundary_accepts_1183_and_refuses_1184() {
     assert_eq!(over_limit.ironwood_payload_count(), 1_184);
     assert_eq!(over_limit.encode(), Err(CodecError::Length));
 }
+
+#[test]
+fn range_header_matches_decoder_and_rejects_oversized_record_slot() {
+    let records = crate::test_utils::mixed_records(RANGE_SIZE);
+    let encoded = encode_range(&records).unwrap();
+    let header = RangeHeader::parse(&encoded[..RANGE_HEADER_BYTES], encoded.len() as u64).unwrap();
+    assert_eq!(header.start(), 0);
+    for index in [0, 500, 999] {
+        let (offset, len) = header.record_span(index).unwrap();
+        let slot = &encoded[offset as usize..offset as usize + len];
+        let (raw, decoded) = header.decode_slot(index, slot).unwrap();
+        assert_eq!(raw, RangeDecoder::new(&encoded).unwrap().record_bytes(index).unwrap());
+        assert_eq!(decoded, records[index]);
+    }
+
+    // A crafted header putting more than MAX_RANGE_RECORD_SLOT_BYTES into one record slot must
+    // fail `record_span` before any caller allocates a buffer for that slot.
+    let mut oversized = encoded[..RANGE_HEADER_BYTES].to_vec();
+    let huge_slot = (MAX_RANGE_RECORD_SLOT_BYTES + 1) as u32;
+    for slot in 1..=RANGE_SIZE as usize {
+        let pos = RANGE_ENVELOPE_BYTES + slot * size_of::<u32>();
+        oversized[pos..pos + 4].copy_from_slice(&huge_slot.to_be_bytes());
+    }
+    let total_len = RANGE_HEADER_BYTES as u64 + u64::from(huge_slot);
+    let crafted = RangeHeader::parse(&oversized, total_len).unwrap();
+    assert_eq!(crafted.record_span(0), Err(CodecError::Length));
+}

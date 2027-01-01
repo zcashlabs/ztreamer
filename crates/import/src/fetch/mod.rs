@@ -23,7 +23,11 @@
 //! its manifest entry. A blob that fails this check is [`FetchError::Digest`].
 //! [`Fetcher::epoch_blobs`] reads the blobs of an epoch at the same time.
 
+mod staged;
+
 use std::{fmt, pin::Pin, sync::Arc, time::Duration};
+
+pub(crate) use staged::{FetchedBlob, StageFetchError};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -45,7 +49,7 @@ use ztreamer_snapshot::manifest_entry::{
     BlobMismatch, MANIFEST_VERSION, MAX_RANGES, ManifestEntry, WireError,
 };
 
-use crate::importer::MAX_BLOB_BYTES_BEFORE_INSTALL;
+use crate::importer::{MAX_BLOB_BYTES_BEFORE_INSTALL, budget::StagingDir};
 use ztreamer_snapshot::{
     epoch::Epoch,
     layout::{ManifestPath, ManifestPointer, PointerError, RangePath, SignatureFile},
@@ -399,7 +403,7 @@ impl Fetcher {
                 },
             });
         }
-        let mut blob = BytesMut::new();
+        let mut blob = Vec::new();
         let mut stalled = StalledResumes::from(self.resume_rule);
         let mut resumes = 0_u32;
         loop {
@@ -428,7 +432,7 @@ impl Fetcher {
         }
         entry
             .check_blob(&blob)
-            .map(|()| blob.freeze())
+            .map(|()| Bytes::from(blob))
             .map_err(|mismatch| FetchError::Digest { start_height: entry.start_height, mismatch })
     }
 
@@ -446,9 +450,40 @@ impl Fetcher {
             .await
     }
 
+    /// Fetches the blobs of `epoch` in height order into memory (when `staging` is `None`) or
+    /// into unlinked temporary files inside `staging` (when `Some`).
+    pub(crate) async fn epoch_fetched_blobs(
+        &self,
+        epoch: &Epoch<'_>,
+        staging: Option<&StagingDir>,
+    ) -> Result<Vec<FetchedBlob>, StageFetchError> {
+        let Some(staging) = staging else {
+            return Ok(self
+                .epoch_blobs(epoch)
+                .await?
+                .into_iter()
+                .map(FetchedBlob::Memory)
+                .collect());
+        };
+        let fetches: Vec<_> = epoch
+            .entries()
+            .iter()
+            .map(|entry| staged::fetch_staged_blob(&*self.source, self.resume_rule, entry, staging))
+            .collect();
+        let files = stream::StreamExt::buffered(stream::iter(fetches), BLOB_FETCHES_PER_EPOCH)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(files.into_iter().map(FetchedBlob::File).collect())
+    }
+
     /// Appends the bytes of the blob of `entry` from `blob.len()` to `blob`, with one request.
-    async fn transfer(&self, entry: &ManifestEntry, blob: &mut BytesMut) -> Result<(), FetchError> {
+    ///
+    /// Grows capacity geometrically without pre-allocating `entry.blob_len` upfront and without
+    /// overshooting `entry.blob_len`, so lying peers cannot trigger upfront allocation and valid
+    /// blobs never exceed their reserved byte budget.
+    async fn transfer(&self, entry: &ManifestEntry, blob: &mut Vec<u8>) -> Result<(), FetchError> {
         let mut chunks = self.source.fetch_blob(entry, blob.len() as u64).await?;
+        let max_len = usize::try_from(entry.blob_len).unwrap_or(usize::MAX);
         // More bytes than the entry gives fail the digest check: stop before copying oversized
         // chunks into memory.
         while let Some(chunk) = chunks.next().await {
@@ -459,6 +494,11 @@ impl Fetcher {
                     start_height: entry.start_height,
                     mismatch: BlobMismatch::Len { expected: entry.blob_len, actual: next_len },
                 });
+            }
+            let needed = blob.len() + chunk.len();
+            if needed > blob.capacity() {
+                let target_cap = blob.capacity().saturating_mul(2).max(needed).min(max_len);
+                blob.reserve_exact(target_cap - blob.len());
             }
             blob.extend_from_slice(&chunk);
         }

@@ -14,7 +14,6 @@ workspace = true
 # its snapshot directory, an HTTP server for that directory and a Replicator gRPC server.
 test-utils = [
     "dep:chrono",
-    "dep:tempfile",
     "dep:ztreamer-embedded",
     "dep:ztreamer-replicator",
     "dep:ztreamer-sync",
@@ -39,9 +38,9 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 incrementalmerkletree.workspace = true
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tempfile = { version = "3", optional = true }
+tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tokio-stream = "0.1"
 tonic = "0.14.6"
 tracing = "0.1"

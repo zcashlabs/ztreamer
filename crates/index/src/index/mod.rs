@@ -165,7 +165,7 @@ mod tree_tables;
 mod writer;
 use crate::metrics::record_durable_height;
 pub use batch::{EncodedBatch, WriteBatch};
-pub use checked_range::{CheckedRange, RangeCheckError};
+pub use checked_range::{CheckedRange, FileCheckError, RangeCheckError};
 pub use error::{IndexError, TreeError};
 use metadata::Metadata;
 use range_meta::RangeMeta;
@@ -229,6 +229,11 @@ impl Index {
             return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
         }
         Self::open_with(path, map_size, |metadata, txn| metadata.get_identity(txn).map(drop))
+    }
+
+    /// The directory holding this index environment.
+    pub fn path(&self) -> &Path {
+        self.env.path()
     }
 
     /// The chain of the index, as its identity row stores it.
@@ -486,7 +491,7 @@ impl Index {
         if !chain.links_to(state.install_parent_hash(), state.tree_sizes) {
             return Err(IndexError::RangeBlob { height: start });
         }
-        writer.install(start, range.blob(), chain, meta)
+        writer.install_checked(start, range, meta)
     }
 
     /// Atomically writes a batch and packs newly sealed ranges.

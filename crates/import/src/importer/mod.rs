@@ -14,8 +14,11 @@
 //! the manifest starts the import with the part of that epoch after the tip
 //! ([`Epoch::part_after`]). The work on one epoch is:
 //!
-//! 1. Take its part of a byte budget of [`MAX_BLOB_BYTES_BEFORE_INSTALL`], in height order.
-//!    The epoch keeps it until its install.
+//! 1. Reserve its exact declared byte length in height order: epochs up to
+//!    [`MAX_BLOB_BYTES_BEFORE_INSTALL`] reserve resident heap memory, while larger valid epochs
+//!    (up to [`MAX_EPOCH_BLOB_BYTES`]) reserve temporary disk staging space under
+//!    [`MAX_STAGED_BYTES_BEFORE_INSTALL`] and stream blobs to unlinked temporary files in the
+//!    index directory. The epoch keeps its reservation until its install finishes or it drops.
 //! 2. Fetch its blobs with [`Fetcher::blob`], all at the same time, and keep them in height
 //!    order. The request limit of the source sets the requests on the wire. A blob with a wrong
 //!    digest, or a fetch that fails after its resumes, stops the import with the error of the
@@ -54,13 +57,14 @@
 //! [`SamplePlan::sample`]: crate::sample::SamplePlan::sample
 //! [`VerifyState::Verified`]: ztreamer_index::index::range_meta::VerifyState::Verified
 
+pub(crate) mod budget;
 mod epoch_import;
 mod progress;
 
 use std::{future, num::NonZeroUsize, pin, sync::Arc, thread};
 
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tracing::{Instrument as _, Span, info};
 use zakura_chain::{block, parameters::Network};
 use ztreamer_blocking::{BlockingTask, BlockingTaskCancelled};
@@ -70,18 +74,20 @@ use ztreamer_chain::codec::{
 use ztreamer_index::index::{BlockId, Index, IndexError, IndexState, range_meta::NodeId};
 use ztreamer_snapshot::{epoch::Epoch, manifest::Manifest, manifest_entry::ManifestEntry};
 
-use self::{epoch_import::EpochImport, progress::ImportProgress};
+pub use self::budget::{
+    MAX_BLOB_BYTES_BEFORE_INSTALL, MAX_EPOCH_BLOB_BYTES, MAX_STAGED_BYTES_BEFORE_INSTALL,
+};
+use self::{
+    budget::{BudgetStats, ImportBudgets},
+    epoch_import::EpochImport,
+    progress::ImportProgress,
+};
 use crate::{
     attest::{Attestor, EpochError, NodeError},
     fetch::{FetchError, Fetcher, RangeSource},
     retry::StartupRetry,
     sample::{SamplePlan, Sampler},
 };
-
-/// The byte budget of the blobs from their fetch to their install. Each epoch takes the bytes
-/// of its blobs before its fetch, in height order, and keeps them until its install. The
-/// largest mainnet epoch holds 258 MB of blobs. An epoch above the budget takes the full budget.
-pub const MAX_BLOB_BYTES_BEFORE_INSTALL: u64 = 2 << 30;
 
 /// The node that attests and samples the imported epochs.
 #[derive(Clone)]
@@ -202,6 +208,18 @@ pub enum ImportError {
         /// The maximum valid packed range blob length.
         max: u64,
     },
+    /// A manifest epoch declares total blob bytes above [`MAX_EPOCH_BLOB_BYTES`].
+    #[error(
+        "manifest epoch through {end_height} declares {blob_bytes} blob bytes, above maximum {max}"
+    )]
+    EpochTooLarge {
+        /// The end height of the oversized epoch.
+        end_height: u32,
+        /// The total blob length declared across the ranges of the epoch.
+        blob_bytes: u64,
+        /// The maximum declared blob bytes allowed for one epoch.
+        max: u64,
+    },
     /// The index is sealed at or above the manifest.
     #[error("index is sealed through {index}, at or above the manifest ({manifest})")]
     Ahead {
@@ -310,6 +328,10 @@ pub struct Importer {
     index: Arc<Index>,
     config: ImportConfig,
     startup_retry: StartupRetry,
+    blob_memory_budget: u64,
+    staged_byte_budget: u64,
+    max_epoch_blob_bytes: u64,
+    budget_stats: Arc<BudgetStats>,
 }
 
 impl Importer {
@@ -326,6 +348,10 @@ impl Importer {
             index,
             config,
             startup_retry: StartupRetry::default(),
+            blob_memory_budget: MAX_BLOB_BYTES_BEFORE_INSTALL,
+            staged_byte_budget: MAX_STAGED_BYTES_BEFORE_INSTALL,
+            max_epoch_blob_bytes: MAX_EPOCH_BLOB_BYTES,
+            budget_stats: Arc::new(BudgetStats::default()),
         }
     }
 
@@ -335,6 +361,22 @@ impl Importer {
     pub const fn with_startup_retry(mut self, startup_retry: StartupRetry) -> Self {
         self.startup_retry = startup_retry;
         self
+    }
+
+    /// Overrides the resident blob memory budget, staged disk budget, and epoch ceiling for tests,
+    /// returning the shared live/peak accounting counters.
+    #[cfg(test)]
+    pub(crate) fn with_test_budgets(
+        mut self,
+        blob_memory_budget: u64,
+        staged_byte_budget: u64,
+        max_epoch_blob_bytes: u64,
+    ) -> (Self, Arc<BudgetStats>) {
+        self.blob_memory_budget = blob_memory_budget;
+        self.staged_byte_budget = staged_byte_budget;
+        self.max_epoch_blob_bytes = max_epoch_blob_bytes;
+        let stats = Arc::clone(&self.budget_stats);
+        (self, stats)
     }
 
     /// Imports the epochs of the manifest after the sealed tip of the index, as the module
@@ -381,26 +423,28 @@ impl Importer {
             verified_through: state.verified_through(),
             ..ImportReport::default()
         };
+        let budgets = Arc::new(ImportBudgets::new(
+            self.blob_memory_budget,
+            self.staged_byte_budget,
+            self.index.path().to_path_buf(),
+            Arc::clone(&self.budget_stats),
+        ));
         let epoch_import = EpochImport::new(self, manifest, first_epoch, sealed);
         let epoch_import = Arc::new(epoch_import);
         let epochs: Vec<_> =
             epoch_import.epochs_to_import().map(|at| epoch_import.manifest_epoch(at)).collect();
         let mut progress = ImportProgress::start(&epochs);
-        let blob_byte_budget = Arc::new(Semaphore::new(MAX_BLOB_BYTES_BEFORE_INSTALL as usize));
         let stop_signal = async move {
             wait_for_shutdown(&mut shutdown).await;
         };
         let epochs = stream::iter(epoch_import.epochs_to_import())
             .then(|at| {
-                let budget = Arc::clone(&blob_byte_budget);
-                let bytes = epoch_import.blob_bytes_in_budget(at);
-                async move {
-                    let budget_permit = budget.acquire_many_owned(bytes).await;
-                    (at, budget_permit.expect("the budget is never closed"))
-                }
+                let budgets = Arc::clone(&budgets);
+                let bytes = epoch_import.epoch_blob_bytes(at);
+                async move { (at, budgets.reserve_epoch(bytes).await) }
             })
-            .map(|(at, budget_permit)| {
-                let fetch_and_verify = Arc::clone(&epoch_import).fetch_and_verify(at);
+            .map(|(at, reservation)| {
+                let fetch_and_verify = Arc::clone(&epoch_import).fetch_and_verify(at, reservation);
                 // The epoch carries its span from the fetch to the install.
                 let span = epoch_import.epoch_span(at);
                 let rows = {
@@ -409,7 +453,7 @@ impl Importer {
                         let rows = fetch_and_verify
                             .await
                             .inspect_err(|error| record_error(&span, error))?;
-                        Ok::<_, ImportError>((at, rows, budget_permit, span))
+                        Ok::<_, ImportError>((at, rows, span))
                     }
                 };
                 rows.instrument(span)
@@ -420,7 +464,7 @@ impl Importer {
         // `buffered` gives the epochs in height order. Thus the error of an epoch comes after
         // the install of each epoch below it.
         let mut next_epoch = epoch_import.epochs_to_import().start;
-        while let Some((at, rows, _budget_permit, span)) = epochs.try_next().await? {
+        while let Some((at, rows, span)) = epochs.try_next().await? {
             if let Some(pending) = pending_mutable_delete.take() {
                 epoch_import
                     .delete_mutable_suffix(pending)
@@ -491,6 +535,26 @@ impl Importer {
                     blob_len: entry.blob_len,
                     max: MAX_RANGE_BLOB_BYTES,
                 })?;
+        }
+        let epoch_limit =
+            self.max_epoch_blob_bytes.min(self.blob_memory_budget.max(self.staged_byte_budget));
+        for epoch in manifest.epochs() {
+            let mut epoch_bytes = 0u64;
+            for entry in epoch.entries() {
+                epoch_bytes =
+                    epoch_bytes.checked_add(entry.blob_len).ok_or(ImportError::EpochTooLarge {
+                        end_height: epoch.end_height(),
+                        blob_bytes: u64::MAX,
+                        max: epoch_limit,
+                    })?;
+            }
+            if epoch_bytes > epoch_limit {
+                return Err(ImportError::EpochTooLarge {
+                    end_height: epoch.end_height(),
+                    blob_bytes: epoch_bytes,
+                    max: epoch_limit,
+                });
+            }
         }
         Ok(())
     }

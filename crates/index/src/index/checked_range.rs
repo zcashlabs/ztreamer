@@ -16,28 +16,49 @@
 //! It does not calculate the digest and does not decode a record. The serial install thus
 //! does not do part 1 again.
 //!
-//! Only [`CheckedRange::check`] and [`CheckedRange::check_with`] make a [`CheckedRange`]. Thus
-//! each value is a proof that the indexer did part 1 on its bytes. [`Bytes`] is immutable,
-//! thus the bytes cannot change after the check.
+//! Only [`CheckedRange::check`], [`CheckedRange::check_with`], [`CheckedRange::check_file`],
+//! and [`CheckedRange::check_file_with`] make a [`CheckedRange`]. Thus each value is a proof
+//! that the indexer did part 1 on its bytes. In-memory blobs use immutable [`Bytes`];
+//! file-backed blobs exclusively own an unlinked temporary [`File`], so external paths cannot
+//! mutate them after the check.
 
-use std::{convert::Infallible, fmt};
+use std::{
+    convert::Infallible,
+    fmt,
+    fs::File,
+    io::{self, BufReader, Read as _, Seek as _, SeekFrom},
+    sync::Mutex,
+};
 
+use heed::RwTxn;
 use prost::bytes::Bytes;
+use zakura_chain::block;
 
 use super::{
     BlockId, IndexError,
-    tables::{RangeChain, SealedRange},
+    tables::{FirstLink, RangeChain, SealedRange, SealedRanges},
 };
-use ztreamer_chain::codec::{CodecError, CompactBlockRecord};
+use ztreamer_chain::codec::{
+    CodecError, CompactBlockRecord, RANGE_HEADER_BYTES, RANGE_SIZE, RangeDecoder, RangeHeader,
+    TreeSizes,
+};
 use ztreamer_snapshot::manifest_entry::{BlobDigest, BlobMismatch, ManifestEntry};
+
+/// Streaming read buffer size used for file-backed digest verification and record decoding.
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// A range blob that passed the checks of an install that do not need the index. The module
 /// docs give the checks.
 pub struct CheckedRange {
-    blob: Bytes,
+    blob: CheckedBlob,
     blob_digest: BlobDigest,
     start: u32,
     chain: RangeChain,
+}
+
+enum CheckedBlob {
+    Memory(Bytes),
+    File { file: Mutex<File>, len: u64, header: RangeHeader },
 }
 
 impl CheckedRange {
@@ -59,7 +80,119 @@ impl CheckedRange {
         entry.check_blob(&blob).map_err(RangeCheckError::Blob)?;
         let range = SealedRange::from_envelope(&blob).map_err(RangeCheckError::Envelope)?;
         let (start, chain) = (range.start(), range.check_chain_with(None, visit)?);
-        Ok(Self { blob, blob_digest: entry.blob_digest, start, chain })
+        Ok(Self { blob: CheckedBlob::Memory(blob), blob_digest: entry.blob_digest, start, chain })
+    }
+
+    /// Streaming equivalent of [`CheckedRange::check`] for a range blob staged in an owned
+    /// temporary [`File`], keeping heap allocation bounded to one record at a time.
+    pub fn check_file(
+        file: File,
+        entry: &ManifestEntry,
+    ) -> Result<Self, FileCheckError<Infallible>> {
+        Self::check_file_with(file, entry, |_| Ok(()))
+    }
+
+    /// Streaming equivalent of [`CheckedRange::check_with`] for a range blob staged in an owned
+    /// temporary [`File`].
+    ///
+    /// Computes the BLAKE3 digest in bounded chunks first (matching [`CheckedRange::check_with`]'s
+    /// error order), then validates the header and decodes records sequentially one slot at a time
+    /// without loading the entire blob into memory.
+    pub fn check_file_with<E>(
+        mut file: File,
+        entry: &ManifestEntry,
+        mut visit: impl FnMut(&CompactBlockRecord) -> Result<(), E>,
+    ) -> Result<Self, FileCheckError<E>> {
+        let file_len = file.metadata()?.len();
+        if file_len != entry.blob_len {
+            return Err(FileCheckError::Check(RangeCheckError::Blob(BlobMismatch::Len {
+                expected: entry.blob_len,
+                actual: file_len,
+            })));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = BlobDigest::hasher();
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+        let mut read_total = 0u64;
+        loop {
+            let read = file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+            read_total = read_total.saturating_add(read as u64);
+        }
+        entry
+            .check_blob_digest(read_total, hasher.finalize())
+            .map_err(|mismatch| FileCheckError::Check(RangeCheckError::Blob(mismatch)))?;
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, &mut file);
+        let header_len = usize::try_from(file_len.min(RANGE_HEADER_BYTES as u64))
+            .expect("RANGE_HEADER_BYTES fits in usize");
+        let mut header_buf = vec![0u8; header_len];
+        reader.read_exact(&mut header_buf)?;
+        let header = RangeHeader::parse(&header_buf, file_len)
+            .map_err(|source| FileCheckError::Check(RangeCheckError::Envelope(source)))?;
+        let range_version = header.version();
+        let start = header.start();
+
+        let mut ids = Vec::with_capacity(RANGE_SIZE as usize);
+        let mut slot_buf = Vec::new();
+        let mut canonical = Vec::new();
+        let (mut below, mut first, mut last): (Option<(block::Hash, TreeSizes)>, _, _) =
+            (None, None, None);
+        for index in 0..RANGE_SIZE as usize {
+            let height = start.saturating_add(index as u32);
+            let (_, slot_len) = header.record_span(index).map_err(|source| {
+                FileCheckError::Check(RangeCheckError::Record { height, source })
+            })?;
+            slot_buf.resize(slot_len, 0);
+            reader.read_exact(&mut slot_buf)?;
+            let record = header
+                .decode_slot(index, &slot_buf)
+                .and_then(|(raw, record)| {
+                    canonical.clear();
+                    record.encode_for_range_version(range_version, &mut canonical)?;
+                    if canonical.as_slice() != raw {
+                        return Err(CodecError::InvalidRecord);
+                    }
+                    Ok(record)
+                })
+                .map_err(|source| {
+                    FileCheckError::Check(RangeCheckError::Record { height, source })
+                })?;
+            visit(&record).map_err(|err| FileCheckError::Check(RangeCheckError::Visit(err)))?;
+            if record.height != height
+                || below.is_some_and(|(previous_hash, previous_sizes)| {
+                    record.previous_hash != previous_hash
+                        || !record.end_tree_sizes.follows(previous_sizes)
+                })
+            {
+                return Err(FileCheckError::Check(RangeCheckError::Chain { height }));
+            }
+            ids.push(BlockId::new(height, record.hash));
+            below = Some((record.hash, record.end_tree_sizes));
+            first.get_or_insert(FirstLink {
+                previous_hash: record.previous_hash,
+                tree_sizes: record.end_tree_sizes,
+            });
+            last = Some(record);
+        }
+        drop(reader);
+        let (first, last) = first.zip(last).expect("a range holds RANGE_SIZE records");
+        let chain = RangeChain { range_version, ids, first, last };
+        Ok(Self {
+            blob: CheckedBlob::File { file: Mutex::new(file), len: file_len, header },
+            blob_digest: entry.blob_digest,
+            start,
+            chain,
+        })
+    }
+
+    /// The range blob format version (`1`/`2` legacy pre-JoinSplit or `3`/`4` self-contained).
+    pub const fn range_version(&self) -> u8 {
+        self.chain.range_version
     }
 
     /// The first height of the range, from the envelope of the blob.
@@ -67,15 +200,50 @@ impl CheckedRange {
         self.start
     }
 
-    /// The bytes of the blob.
-    pub const fn blob(&self) -> &Bytes {
-        &self.blob
+    /// The byte length of the packed range blob.
+    pub const fn len(&self) -> u64 {
+        match &self.blob {
+            CheckedBlob::Memory(bytes) => bytes.len() as u64,
+            CheckedBlob::File { len, .. } => *len,
+        }
+    }
+
+    /// Returns `true` if the blob has zero bytes.
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bytes of the blob when backed by memory, or `None` when staged in a temporary file.
+    pub const fn blob(&self) -> Option<&Bytes> {
+        match &self.blob {
+            CheckedBlob::Memory(bytes) => Some(bytes),
+            CheckedBlob::File { .. } => None,
+        }
+    }
+
+    /// Reads the raw stored bytes of the single record at `index` (`0..RANGE_SIZE`) without
+    /// loading a file-backed range blob into memory.
+    pub fn record_bytes(&self, index: usize) -> Result<Vec<u8>, IndexError> {
+        match &self.blob {
+            CheckedBlob::Memory(bytes) => {
+                Ok(RangeDecoder::new_trusted(bytes)?.record_bytes(index)?.to_vec())
+            }
+            CheckedBlob::File { file, header, .. } => {
+                let (file_offset, slot_len) = header.record_span(index)?;
+                let mut slot = vec![0u8; slot_len];
+                let mut guard = file.lock().expect("staged range file mutex poisoned");
+                guard.seek(SeekFrom::Start(file_offset))?;
+                guard.read_exact(&mut slot)?;
+                drop(guard);
+                Ok(header.slot_record_bytes(&slot)?.to_vec())
+            }
+        }
     }
 
     /// Checks that `entry` gives the length and the digest of the blob. It checks the length
     /// first, as [`ManifestEntry::check_blob`] does. It does not calculate the digest again.
     pub(crate) fn check_entry_blob(&self, entry: &ManifestEntry) -> Result<(), BlobMismatch> {
-        let actual = self.blob.len() as u64;
+        let actual = self.len();
         if entry.blob_len != actual {
             return Err(BlobMismatch::Len { expected: entry.blob_len, actual });
         }
@@ -86,11 +254,24 @@ impl CheckedRange {
     pub(crate) const fn chain(&self) -> &RangeChain {
         &self.chain
     }
-}
 
-impl AsRef<[u8]> for CheckedRange {
-    fn as_ref(&self) -> &[u8] {
-        &self.blob
+    /// Writes the blob into `table` at `start`, streaming directly from disk into LMDB when
+    /// file-backed.
+    pub(crate) fn write_to_table(
+        &self,
+        txn: &mut RwTxn<'_>,
+        table: SealedRanges,
+        start: u32,
+    ) -> Result<(), IndexError> {
+        match &self.blob {
+            CheckedBlob::Memory(bytes) => table.put(txn, start, bytes),
+            CheckedBlob::File { file, len, .. } => {
+                let len = usize::try_from(*len).map_err(|_| CodecError::Length)?;
+                let mut guard = file.lock().expect("staged range file mutex poisoned");
+                guard.seek(SeekFrom::Start(0))?;
+                table.put_from_reader(txn, start, len, &mut *guard)
+            }
+        }
     }
 }
 
@@ -99,10 +280,23 @@ impl fmt::Debug for CheckedRange {
         let last = &self.chain.last;
         f.debug_struct("CheckedRange")
             .field("start", &self.start)
-            .field("len", &self.blob.len())
+            .field("len", &self.len())
+            .field("staged_file", &matches!(self.blob, CheckedBlob::File { .. }))
             .field("end", &BlockId::new(last.height, last.hash))
             .finish_non_exhaustive()
     }
+}
+
+/// Why a file-backed range blob failed [`CheckedRange::check_file`] or
+/// [`CheckedRange::check_file_with`].
+#[derive(Debug, thiserror::Error)]
+pub enum FileCheckError<E> {
+    /// Reading the staged range file failed.
+    #[error("staged range file read failed")]
+    Io(#[from] io::Error),
+    /// The blob failed a range check.
+    #[error(transparent)]
+    Check(#[from] RangeCheckError<E>),
 }
 
 /// Why a blob is not a [`CheckedRange`].
@@ -204,7 +398,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(visited, (0..RANGE_SIZE).collect::<Vec<_>>());
-        assert_eq!((range.start(), range.blob()), (0, &blob));
+        assert_eq!((range.start(), range.blob()), (0, Some(&blob)));
         assert_eq!(range.check_entry_blob(&entry), Ok(()));
         let chain = range.chain();
         assert_eq!(chain.ids.len(), RANGE_SIZE as usize);
@@ -310,5 +504,38 @@ mod tests {
 
     fn block_hash(byte: u8) -> zakura_chain::block::Hash {
         zakura_chain::block::Hash([byte; 32])
+    }
+
+    #[test]
+    fn check_file_verifies_streams_and_reads_single_records() {
+        use std::io::Write as _;
+
+        let (records, blob) = first_range();
+        let entry = ManifestEntry::from_records_and_blob(&records, &blob);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&blob).unwrap();
+
+        let range = CheckedRange::check_file(file, &entry).unwrap();
+        assert_eq!((range.start(), range.len(), range.blob()), (0, blob.len() as u64, None));
+        assert_eq!(range.check_entry_blob(&entry), Ok(()));
+        assert_eq!(range.record_bytes(500).unwrap(), records[500].encode().unwrap());
+
+        // Digest mismatch on a staged file fails before envelope/record decoding.
+        let mut bad_file = tempfile::tempfile().unwrap();
+        let mut flipped = blob.to_vec();
+        flipped[0] ^= 1;
+        bad_file.write_all(&flipped).unwrap();
+        assert!(matches!(
+            CheckedRange::check_file(bad_file, &entry),
+            Err(FileCheckError::Check(RangeCheckError::Blob(BlobMismatch::Digest)))
+        ));
+
+        // Length mismatch on a staged file fails before digest hashing.
+        let mut short_file = tempfile::tempfile().unwrap();
+        short_file.write_all(&blob[..blob.len() - 1]).unwrap();
+        assert!(matches!(
+            CheckedRange::check_file(short_file, &entry),
+            Err(FileCheckError::Check(RangeCheckError::Blob(BlobMismatch::Len { .. })))
+        ));
     }
 }
