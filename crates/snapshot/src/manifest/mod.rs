@@ -5,7 +5,7 @@
 //!   "network": "Mainnet",
 //!   "genesis_hash": "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08",
 //!   "sealed_through": 1785999,
-//!   "manifest_version": 2,
+//!   "manifest_version": 1,
 //!   "entries": [{
 //!     "range_version": 3,
 //!     "start_height": 1785000, "end_height": 1785999,

@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use ztreamer_snapshot::{
     layout::{ManifestPointer, SNAPSHOT_PUBKEY},
-    manifest::{Manifest, ManifestError},
+    manifest::Manifest,
     manifest_entry::ManifestEntry,
     pool::Pool,
 };
@@ -47,20 +47,13 @@ fn the_published_latest_verifies_and_writes_the_same_bytes() {
 
 #[test]
 fn the_published_manifest_obeys_the_rules_and_writes_the_same_bytes() {
-    // Legacy v1 manifests must fail closed once MANIFEST_VERSION advances to 2.
-    assert!(matches!(
-        Manifest::from_json(MANIFEST_PREFIX),
-        Err(ManifestError::Version { version: 1 })
-    ));
-
-    let v2 = MANIFEST_PREFIX.replacen("\"manifest_version\":1", "\"manifest_version\":2", 1);
-    let manifest = Manifest::from_json(&v2).unwrap();
+    let manifest = Manifest::from_json(MANIFEST_PREFIX).unwrap();
 
     assert_eq!(manifest.network(), "Mainnet");
     assert_eq!(manifest.sealed_through(), 19_999);
     let epochs: Vec<_> = manifest.epochs().map(|epoch| epoch.end_height()).collect();
     assert_eq!(epochs, [9_999, 19_999]);
-    assert_eq!(serde_json::to_string(&manifest).unwrap(), v2);
+    assert_eq!(serde_json::to_string(&manifest).unwrap(), MANIFEST_PREFIX);
 }
 
 #[test]

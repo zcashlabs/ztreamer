@@ -10,8 +10,9 @@ use ztreamer_protocol::{EncodedCompactBlock, compact_bytes, proto};
 use self::reader::put_u32;
 pub use self::{
     range::{
-        MAX_RANGE_BLOB_BYTES, RANGE_ENVELOPE_BYTES, RANGE_FORMAT_VERSION, RANGE_SIZE, RangeDecoder,
-        decode_range_record, encode_range, encode_range_from_bytes,
+        LEGACY_RANGE_FORMAT_VERSION, MAX_RANGE_BLOB_BYTES, RANGE_ENVELOPE_BYTES,
+        RANGE_FORMAT_VERSION, RANGE_SIZE, RangeDecoder, decode_range_record, encode_range,
+        encode_range_from_bytes, is_supported_range_version,
     },
     reader::{Reader, put_bytes, put_count, take_bool},
 };
@@ -24,6 +25,10 @@ use crate::{
     types::{CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES},
 };
 
+/// Legacy format version of pre-JoinSplit block records (73-byte envelope, no payload tail).
+/// Builds with `epk-shift` use version 2; plain builds use 1. Supported for reading historical
+/// sealed ranges (`range_version` 1/2) only.
+pub(crate) const LEGACY_BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
 /// Uniform format version of one self-contained block record (compact protobuf plus contiguous
 /// Ironwood opaque payload tail). Builds with `epk-shift` use version 6; plain builds use 5
 /// (versions 1–2 predated JoinSplits; 3–4 were reserved by an unmerged sidecar layout).
@@ -46,6 +51,10 @@ const _: () = assert!(
             as u128
 );
 
+/// Fixed header of a legacy pre-JoinSplit block record (73 bytes):
+/// `version (u8) | height (u32) | hash (32) | previous_hash (32) | compact_len (u32)`.
+const LEGACY_PROTOBUF_ENVELOPE_BYTES: usize =
+    1 + 2 * size_of::<u32>() + 2 * size_of::<block::Hash>();
 /// Fixed header before the compact protobuf payload and contiguous Ironwood payload tail:
 /// `version (u8) | height (u32) | hash (32) | previous_hash (32) | compact_len (u32) | payload_count (u32)`.
 const PROTOBUF_ENVELOPE_BYTES: usize = 1 + 3 * size_of::<u32>() + 2 * size_of::<block::Hash>();
@@ -443,6 +452,45 @@ impl CompactBlockRecord {
         Ok((payload_count_u32, payload_bytes, total))
     }
 
+    /// Appends the canonical storage encoding of this record matching `range_version` (`1`/`2`
+    /// legacy pre-JoinSplit format or `3`/`4` self-contained JoinSplit format) to `bytes`.
+    pub fn encode_for_range_version(
+        &self,
+        range_version: u8,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        if range_version == RANGE_FORMAT_VERSION {
+            self.encode_into(bytes)
+        } else if range_version == LEGACY_RANGE_FORMAT_VERSION {
+            self.encode_legacy_into(bytes)
+        } else {
+            Err(CodecError::Version { kind: "range", version: range_version })
+        }
+    }
+
+    fn encode_legacy_into(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.check()?;
+        if self.ironwood_payload_count() > 0
+            || self.transactions.iter().any(|tx| tx.ironwood_bundle_variant() != 0)
+        {
+            return Err(CodecError::InvalidRecord);
+        }
+        let layout = ProtoLayout::measure(self, TxFilter::All);
+        let compact_len = layout.payload_len();
+        let total = LEGACY_PROTOBUF_ENVELOPE_BYTES
+            .checked_add(compact_len)
+            .filter(|&n| n <= MAX_RECORD_BYTES)
+            .ok_or(CodecError::Length)?;
+        bytes.reserve(total);
+        bytes.push(LEGACY_BLOCK_FORMAT_VERSION);
+        put_u32(bytes, self.height);
+        bytes.extend_from_slice(&self.hash.0);
+        bytes.extend_from_slice(&self.previous_hash.0);
+        put_u32(bytes, compact_len as u32);
+        layout.encode_into(bytes);
+        Ok(())
+    }
+
     /// Appends the canonical self-contained storage encoding of this record to `bytes`.
     pub fn encode_into(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
         self.check()?;
@@ -555,34 +603,54 @@ impl CompactBlockRecord {
     }
 }
 
+pub(crate) fn block_format_version(bytes: &[u8]) -> Result<u8, CodecError> {
+    bytes.first().copied().ok_or(CodecError::Truncated)
+}
+
 pub(crate) fn protobuf_envelope(bytes: &[u8]) -> Result<EncodedBlockRef<'_>, CodecError> {
     if bytes.len() > MAX_INGEST_BLOCK_BYTES {
         return Err(CodecError::Length);
     }
     let mut reader = Reader::new(bytes);
-    if reader.u8()? != BLOCK_FORMAT_VERSION {
-        return Err(CodecError::InvalidRecord);
-    }
+    let version = reader.u8()?;
     let height = reader.u32()?;
     let hash = block::Hash(reader.array()?);
     let previous_hash = block::Hash(reader.array()?);
     let compact_len = reader.count()?;
-    if compact_len.checked_add(PROTOBUF_ENVELOPE_BYTES).is_none_or(|n| n > MAX_RECORD_BYTES) {
-        return Err(CodecError::Length);
+    if version == BLOCK_FORMAT_VERSION {
+        if compact_len.checked_add(PROTOBUF_ENVELOPE_BYTES).is_none_or(|n| n > MAX_RECORD_BYTES) {
+            return Err(CodecError::Length);
+        }
+        let payload_count = reader.count()?;
+        let payload_bytes = payload_count
+            .checked_mul(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+            .filter(|&n| n <= MAX_IRONWOOD_PAYLOAD_BYTES)
+            .ok_or(CodecError::Length)?;
+        let payload = reader.take(compact_len)?;
+        let ironwood_payloads = reader.take(payload_bytes)?;
+        reader.finish().map_err(|_| CodecError::InvalidRecord)?;
+        Ok(EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash },
+            payload,
+            ironwood_payloads,
+        })
+    } else if version == LEGACY_BLOCK_FORMAT_VERSION {
+        if compact_len
+            .checked_add(LEGACY_PROTOBUF_ENVELOPE_BYTES)
+            .is_none_or(|n| n > MAX_RECORD_BYTES)
+        {
+            return Err(CodecError::Length);
+        }
+        let payload = reader.take(compact_len)?;
+        reader.finish().map_err(|_| CodecError::InvalidRecord)?;
+        Ok(EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash },
+            payload,
+            ironwood_payloads: &[],
+        })
+    } else {
+        Err(CodecError::InvalidRecord)
     }
-    let payload_count = reader.count()?;
-    let payload_bytes = payload_count
-        .checked_mul(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
-        .filter(|&n| n <= MAX_IRONWOOD_PAYLOAD_BYTES)
-        .ok_or(CodecError::Length)?;
-    let payload = reader.take(compact_len)?;
-    let ironwood_payloads = reader.take(payload_bytes)?;
-    reader.finish().map_err(|_| CodecError::InvalidRecord)?;
-    Ok(EncodedBlockRef {
-        header: RecordHeader { height, hash, previous_hash },
-        payload,
-        ironwood_payloads,
-    })
 }
 
 #[cfg(test)]

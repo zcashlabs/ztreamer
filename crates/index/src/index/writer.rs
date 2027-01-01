@@ -17,8 +17,8 @@ use super::{
 };
 use crate::metrics::{WriteStage, WriteTimer, record_durable_height};
 use ztreamer_chain::codec::{
-    CompactBlockRecord, RANGE_FORMAT_VERSION, RecordHeader, StoredBlock, TreeSizes,
-    encode_range_from_bytes,
+    CompactBlockRecord, RecordHeader, StoredBlock, TreeSizes, encode_range_from_bytes,
+    is_supported_range_version,
 };
 use ztreamer_snapshot::pool::Pool;
 
@@ -217,7 +217,8 @@ impl<'env> IndexWriter<'env> {
     ) -> Result<IndexState, IndexError> {
         let last = &chain.last;
         let entry = &meta.entry;
-        if entry.range_version != RANGE_FORMAT_VERSION
+        if !is_supported_range_version(entry.range_version)
+            || entry.range_version != chain.range_version
             || entry.start_height != start
             || entry.end_height != last.height
             || entry.end_hash != last.hash

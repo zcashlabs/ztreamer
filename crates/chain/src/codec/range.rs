@@ -5,8 +5,9 @@ use std::fmt;
 use zakura_chain::block;
 
 use super::{
-    CodecError, CompactBlockRecord, EncodedBlockRef, MAX_INGEST_BLOCK_BYTES, RecordHeader,
-    StoredBlock, protobuf_envelope,
+    BLOCK_FORMAT_VERSION, CodecError, CompactBlockRecord, EncodedBlockRef,
+    LEGACY_BLOCK_FORMAT_VERSION, MAX_INGEST_BLOCK_BYTES, RecordHeader, StoredBlock,
+    block_format_version, protobuf_envelope,
     reader::{Reader, put_u32, set_u32},
 };
 use crate::epk_shift;
@@ -14,9 +15,27 @@ use crate::epk_shift;
 /// The number of blocks in a sealed range.
 pub const RANGE_SIZE: u32 = 1_000;
 
+/// Legacy format version of packed range blobs carrying pre-JoinSplit block records (versions 1
+/// plain / 2 `epk-shift`). Accepted when reading or importing historical published ranges.
+pub const LEGACY_RANGE_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
+
 /// Format version of packed range blobs carrying self-contained block records. Builds with
 /// `epk-shift` use version 4; plain builds use 3 (versions 1 and 2 stored pre-JoinSplit records).
 pub const RANGE_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 4 } else { 3 };
+
+/// Returns `true` if this build can decode and install a range blob with `version` (either the
+/// current self-contained format or the matching legacy pre-JoinSplit format).
+pub const fn is_supported_range_version(version: u8) -> bool {
+    version == RANGE_FORMAT_VERSION || version == LEGACY_RANGE_FORMAT_VERSION
+}
+
+const fn expected_block_version(range_version: u8) -> u8 {
+    if range_version == LEGACY_RANGE_FORMAT_VERSION {
+        LEGACY_BLOCK_FORMAT_VERSION
+    } else {
+        BLOCK_FORMAT_VERSION
+    }
+}
 
 /// The bytes of a range before its offset table: the format version, the first and the last
 /// height, the previous hash of the first block, and the hash of the last block.
@@ -61,9 +80,12 @@ impl RangeRecord for CompactBlockRecord {
     }
 }
 
-/// The bytes of a `mutable_blocks` row. They are already the record encoding.
+/// The bytes of a `mutable_blocks` row. They are already the current record encoding.
 impl RangeRecord for &[u8] {
     fn id(&self) -> Result<(u32, block::Hash, block::Hash), CodecError> {
+        if block_format_version(self)? != BLOCK_FORMAT_VERSION {
+            return Err(CodecError::InvalidRecord);
+        }
         protobuf_envelope(self).map(|r| (r.header.height, r.header.hash, r.header.previous_hash))
     }
 
@@ -172,6 +194,7 @@ pub fn decode_range_record(bytes: &[u8], index: usize) -> Result<CompactBlockRec
 /// unvalidated and may be out of order or out of bounds for `body`. Every accessor on
 /// `RangeDecoder` MUST therefore slice `body` via `.get(..)` and never via unchecked indexing.
 pub struct RangeDecoder<'a> {
+    version: u8,
     start: u32,
     first_previous_hash: block::Hash,
     terminal_hash: block::Hash,
@@ -219,7 +242,7 @@ impl<'a> RangeDecoder<'a> {
         }
         let mut reader = Reader::new(bytes);
         let version = reader.u8()?;
-        if version != RANGE_FORMAT_VERSION {
+        if !is_supported_range_version(version) {
             return Err(CodecError::Version { kind: "range", version });
         }
         let start = reader.u32()?;
@@ -232,11 +255,16 @@ impl<'a> RangeDecoder<'a> {
 
         let offsets = reader.take((RANGE_SIZE as usize + 1) * size_of::<u32>())?;
         let body = reader.take(reader.remaining())?;
-        let decoder = Self { start, first_previous_hash, terminal_hash, offsets, body };
+        let decoder = Self { version, start, first_previous_hash, terminal_hash, offsets, body };
         if decoder.offset(0) != 0 || decoder.offset(RANGE_SIZE as usize) != body.len() {
             return Err(CodecError::Length);
         }
         Ok(decoder)
+    }
+
+    /// The range blob format version (`1`/`2` legacy pre-JoinSplit or `3`/`4` self-contained).
+    pub const fn version(&self) -> u8 {
+        self.version
     }
 
     /// The first height of the range.
@@ -282,6 +310,9 @@ impl<'a> RangeDecoder<'a> {
         let record_len = envelope.count()?;
         let bytes = envelope.take(record_len)?;
         envelope.finish()?;
+        if block_format_version(bytes)? != expected_block_version(self.version) {
+            return Err(CodecError::InvalidRecord);
+        }
         Ok(bytes)
     }
 

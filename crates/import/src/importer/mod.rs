@@ -64,7 +64,9 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument as _, Span, info};
 use zakura_chain::{block, parameters::Network};
 use ztreamer_blocking::{BlockingTask, BlockingTaskCancelled};
-use ztreamer_chain::codec::{CompactBlockRecord, MAX_RANGE_BLOB_BYTES, RANGE_FORMAT_VERSION};
+use ztreamer_chain::codec::{
+    CompactBlockRecord, MAX_RANGE_BLOB_BYTES, RANGE_FORMAT_VERSION, is_supported_range_version,
+};
 use ztreamer_index::index::{BlockId, Index, IndexError, IndexState, range_meta::NodeId};
 use ztreamer_snapshot::{epoch::Epoch, manifest::Manifest, manifest_entry::ManifestEntry};
 
@@ -469,7 +471,7 @@ impl Importer {
         }
         let mut total_bytes = 0u64;
         for entry in manifest.entries() {
-            if entry.range_version != RANGE_FORMAT_VERSION {
+            if !is_supported_range_version(entry.range_version) {
                 return Err(ImportError::RangeVersion {
                     start_height: entry.start_height,
                     manifest: entry.range_version,

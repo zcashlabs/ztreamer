@@ -108,6 +108,7 @@ impl SamplePlan {
         for (entry, blob) in epoch.entries().iter().zip(blobs) {
             let start = entry.start_height;
             let decoder = RangeDecoder::new(blob.as_ref()).map_err(|_| Check::Decode.at(start))?;
+            let range_version = decoder.version();
             for offset in self.offsets(start) {
                 let height = start.saturating_add(offset);
                 let raw_record = decoder
@@ -127,11 +128,12 @@ impl SamplePlan {
                     let Some(expected) = parse_block(&block)?.into_record(before) else {
                         return Ok(false);
                     };
-                    let expected = expected.encode()?;
+                    let mut expected_bytes = Vec::new();
+                    expected.encode_for_range_version(range_version, &mut expected_bytes)?;
                     // Compare against the exact stored record bytes (not a re-encoded decoded
                     // view) so both canonical protobuf framing and the full contiguous Ironwood
                     // opaque payload tail are authenticated against the trusted node.
-                    Ok(raw_record == expected)
+                    Ok(raw_record == expected_bytes)
                 })
                 .join_flattened()
                 .await

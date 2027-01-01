@@ -80,7 +80,7 @@ First, ztreamerd imports sealed ranges from the one `--replicate-from` source. O
 - the `http://` or `https://` base URL of a snapshot; or
 - the `host:port` of a ztreamerd peer. The peer serves the Replicator service on its gRPC listener, without TLS.
 
-Indexes and snapshots use manifest v2 with self-contained block records (compact protobuf plus contiguous `1,690`-byte Ironwood JoinSplit opaque payloads). Both embedded and replicated remote nodes store and serve the same complete ranges; rebuild older v1 indexes and snapshots.
+Newly sealed ranges use self-contained block records (`range_version` 3 plain / 4 `epk-shift`: compact protobuf plus contiguous `1,690`-byte Ironwood JoinSplit opaque payloads) inside manifest v1, while historical pre-NU9 published ranges (`range_version` 1 / 2) remain readable. Both embedded and replicated remote nodes store and serve the same complete ranges; rebuild existing local indexes for schema 7/8.
 
 The import refuses a manifest that the built-in snapshot key did not sign. To import a snapshot of `export-snapshot`, give its 32-byte Ed25519 verification key as hex: `--snapshot-key HEX`. The import also refuses a manifest of a different network or genesis block.
 

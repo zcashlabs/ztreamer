@@ -355,14 +355,16 @@ impl<'txn> SealedRange<'txn> {
                 .decoder
                 .record_bytes(offset)
                 .map_err(|source| RangeCheckError::Record { height, source })?;
+            let range_version = self.decoder.version();
             let record: CompactBlockRecord = self
                 .read(height)
                 .and_then(|record: CompactBlockRecord| {
                     // Verify that the stored wire bytes match canonical encoding byte-for-byte
-                    // (which also runs `record.check()`) so noncanonical/retired fields cannot
-                    // bypass decoded checks and leak through zero-decode serving.
+                    // for this range's format version (which also runs `record.check()`) so
+                    // noncanonical/retired fields cannot bypass decoded checks and leak through
+                    // zero-decode serving.
                     canonical.clear();
-                    record.encode_into(&mut canonical)?;
+                    record.encode_for_range_version(range_version, &mut canonical)?;
                     if canonical.as_slice() != raw {
                         return Err(CodecError::InvalidRecord);
                     }
@@ -387,7 +389,7 @@ impl<'txn> SealedRange<'txn> {
             last = Some(record);
         }
         let (first, last) = first.zip(last).expect("a range holds RANGE_SIZE records");
-        Ok(RangeChain { ids, first, last })
+        Ok(RangeChain { range_version: self.decoder.version(), ids, first, last })
     }
 }
 
@@ -400,9 +402,10 @@ pub(crate) struct FirstLink {
     pub(crate) tree_sizes: TreeSizes,
 }
 
-/// The result of [`SealedRange::check_chain_with`]: the id of each block in height order, the
-/// link of the first record, and the last record.
+/// The result of [`SealedRange::check_chain_with`]: the range format version, the id of each block
+/// in height order, the link of the first record, and the last record.
 pub(crate) struct RangeChain {
+    pub(crate) range_version: u8,
     pub(crate) ids: Vec<BlockId>,
     pub(crate) first: FirstLink,
     pub(crate) last: CompactBlockRecord,
