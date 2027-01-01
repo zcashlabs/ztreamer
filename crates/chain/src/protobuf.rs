@@ -44,8 +44,8 @@ pub(crate) const ACTION_SHIFTED_FIELD_LEN: usize = 1 + 2 + ACTION_SHIFTED_BODY_L
 const IRONWOOD_OUTPUT_BODY_LEN: usize = 2 * BYTES_32_FIELD_LEN + BYTES_52_FIELD_LEN;
 /// `CompactIronwoodJoinSplit.outputs` element (tag 2, 1-byte length 122 + 122 bytes).
 pub(crate) const IRONWOOD_OUTPUT_FIELD_LEN: usize = 1 + 1 + IRONWOOD_OUTPUT_BODY_LEN;
-/// `CompactTx.ironwood_join_splits` tag (`16`) key length in bytes.
-const JOIN_SPLIT_KEY_LEN: usize = 2;
+/// `CompactTx.ironwood_join_splits` tag (`14`) key length in bytes.
+const JOIN_SPLIT_KEY_LEN: usize = 1;
 
 // Compile-time checks for the single-byte and two-byte varint length assumptions below.
 const _: () = assert!(
@@ -55,7 +55,7 @@ const _: () = assert!(
     encoded_len_varint(ACTION_BASE_BODY_LEN as u64) == 2
         && encoded_len_varint(ACTION_SHIFTED_BODY_LEN as u64) == 2
 );
-const _: () = assert!(key_len(16) == JOIN_SPLIT_KEY_LEN);
+const _: () = assert!(key_len(14) == JOIN_SPLIT_KEY_LEN);
 
 // Wire-format changes here must also update `ProtoLayout` (guarded by
 // `direct_encode_matches_prost_byte_for_byte_across_block_shapes` in `codec/tests.rs`).
@@ -460,7 +460,7 @@ fn encode_join_split(bytes: &mut Vec<u8>, record: &CompactJoinSplit) {
         assert!(IRONWOOD_OUTPUT_BODY_LEN < 128);
     }
     let body_len = join_split_body_len(record);
-    encode_key(16, WireType::LengthDelimited, bytes);
+    encode_key(14, WireType::LengthDelimited, bytes);
     encode_varint(body_len as u64, bytes);
     for nf in &record.nullifiers {
         put_fixed_bytes::<1, _>(bytes, nf);
@@ -494,7 +494,7 @@ fn encode_transaction(bytes: &mut Vec<u8>, tx: &CompactTransaction, tx_len: usiz
     for nf in &tx.orchard_spend_nullifiers {
         put_fixed_bytes::<12, _>(bytes, nf);
     }
-    put_u32_field(bytes, 15, tx.ironwood_bundle_variant());
+    put_u32_field(bytes, 13, tx.ironwood_bundle_variant());
     for record in tx.ironwood_join_splits() {
         encode_join_split(bytes, record);
     }

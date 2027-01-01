@@ -83,7 +83,6 @@ pub struct CompactService {
     utxo_max_response_bytes: usize,
     ping_enabled: bool,
     pq_compact_support: bool,
-    ironwood_payload_support: bool,
 }
 
 impl std::fmt::Debug for CompactService {
@@ -92,7 +91,6 @@ impl std::fmt::Debug for CompactService {
             .field("chain_name", &self.chain_name)
             .field("ping_enabled", &self.ping_enabled)
             .field("pq_compact_support", &self.pq_compact_support)
-            .field("ironwood_payload_support", &self.ironwood_payload_support)
             .finish_non_exhaustive()
     }
 }
@@ -136,7 +134,6 @@ impl CompactService {
             utxo_max_response_bytes: MAX_UTXO_RESPONSE_BYTES,
             ping_enabled: false,
             pq_compact_support: false,
-            ironwood_payload_support: false,
         }
     }
 
@@ -193,14 +190,6 @@ impl CompactService {
     /// is set. Off by default.
     pub const fn with_pq_compact_support(mut self, enabled: bool) -> Self {
         self.pq_compact_support = enabled;
-        self
-    }
-
-    /// Serves `CompactIronwoodOutput.opaquePayload` from self-contained indexed block records and
-    /// the volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
-    /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set. Off by default.
-    pub const fn with_ironwood_payload_support(mut self, enabled: bool) -> Self {
-        self.ironwood_payload_support = enabled;
         self
     }
 
@@ -318,23 +307,20 @@ impl CompactService {
             lightwallet_protocol_version: "v0.7.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
-            pq_shielded_support: true,
-            ironwood_join_split_payload_support: self.ironwood_payload_support_enabled(),
+            pq_shielded_support: self.pq_shielded_support(),
             ..Default::default()
         }
     }
 
-    /// Returns `true` when `ironwood_payload_support` is enabled.
-    ///
-    /// Every indexed and volatile block in schema 7/8 is self-contained (carrying both its
-    /// compact protobuf bytes and contiguous `1,690`-byte Ironwood opaque payload tail), so
-    /// payload serving is a pure serving-policy flag with no separate coverage watermark.
-    pub(crate) const fn ironwood_payload_support_enabled(&self) -> bool {
+    /// Returns `true`: every indexed and volatile block in schema 7/8 is self-contained (carrying
+    /// `orchardSpendNullifiers`, `ironwoodJoinSplits`, and contiguous `1,690`-byte Ironwood opaque
+    /// payloads), so embedded and replicated nodes both advertise `LightdInfo.pqShieldedSupport`.
+    pub(crate) const fn pq_shielded_support(&self) -> bool {
         const _: () = assert!(
             IRONWOOD_OPAQUE_PAYLOAD_BYTES == 1_690,
             "lightwallet-protocol#6 requires 1,690-byte Ironwood opaque payloads"
         );
-        self.ironwood_payload_support
+        true
     }
 
     /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is

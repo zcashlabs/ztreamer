@@ -117,10 +117,6 @@ pub struct ServerConfig {
     /// Serve `CompactTx.pqVin` and `CompactTx.pqVout` on demand from the node in `GetBlock`,
     /// `GetBlockRange`, and `GetMempoolTx`, and report `LightdInfo.pqCompactSupport = true`.
     pub pq_compact_support: bool,
-    /// Serve `CompactIronwoodOutput.opaquePayload` from self-contained indexed records and the
-    /// volatile head in `GetBlockRange` and `GetMempoolTx`, and report
-    /// `LightdInfo.ironwoodJoinSplitPayloadSupport = true`. Off by default.
-    pub ironwood_payload_support: bool,
     /// The concurrency limits of the gRPC server.
     pub limits: GrpcLimits,
     /// In-memory RPC cache sizes, TTLs, and background warming controls.

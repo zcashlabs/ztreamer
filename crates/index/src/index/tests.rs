@@ -1552,8 +1552,8 @@ fn self_contained_joinsplit_payloads_survive_seal_install_and_reorg() {
     assert!(deep_tail[..IRONWOOD_OPAQUE_PAYLOAD_BYTES].iter().all(|&b| b == 0xdd));
     assert!(deep_tail[IRONWOOD_OPAQUE_PAYLOAD_BYTES..].iter().all(|&b| b == 0xde));
 
-    // Canonical check rejects an imported range blob carrying retired/unknown tag 13 while
-    // preserving exact canonical outer field order (tag 7 before tag 8).
+    // Canonical check rejects an imported range blob carrying an unknown/unallocated tag (15)
+    // while preserving exact canonical outer field order (tag 7 before tag 8).
     let mut noncanonical_records: Vec<_> = (0..RANGE_SIZE).map(|h| record(h, Vec::new())).collect();
     noncanonical_records[0].transactions.push(make_joinsplit_tx(0x11));
     noncanonical_records[0].end_tree_sizes.ironwood = 2;
@@ -1561,12 +1561,12 @@ fn self_contained_joinsplit_payloads_survive_seal_install_and_reorg() {
         r.end_tree_sizes.ironwood = 2;
     }
     let mut rows: Vec<_> = noncanonical_records.iter().map(|r| r.encode().unwrap()).collect();
-    // Inject retired field 13 into block 0's compact protobuf (ignored by prost decode, caught by
+    // Inject unknown field 15 into block 0's compact protobuf (ignored by prost decode, caught by
     // canonical re-encode comparison).
     let mut raw0 = noncanonical_records[0].to_proto();
     let meta = raw0.chain_metadata.take().unwrap();
     let mut tx_bytes = prost::Message::encode_to_vec(&raw0.vtx[0]);
-    prost::encoding::bytes::encode(13, &vec![0x99; 32], &mut tx_bytes);
+    prost::encoding::bytes::encode(15, &vec![0x99; 32], &mut tx_bytes);
     raw0.vtx.clear();
     let mut payload = prost::Message::encode_to_vec(&raw0);
     prost::encoding::bytes::encode(7, &tx_bytes, &mut payload);

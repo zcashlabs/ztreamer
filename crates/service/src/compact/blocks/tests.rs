@@ -1810,10 +1810,8 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
     let ctx =
         EphemeralService::with_backend(&[], None, crate::test_utils::NodeBlocks::synthetic(10))
             .await;
-    let disabled = ctx.service.clone();
-    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
-    assert!(!disabled.lightd_info().ironwood_join_split_payload_support);
-    assert!(enabled.lightd_info().ironwood_join_split_payload_support);
+    let enabled = ctx.service.clone();
+    assert!(enabled.lightd_info().pq_shielded_support);
 
     let action = |seed: u8| CompactShieldedAction {
         nullifier: [seed; 32],
@@ -1871,32 +1869,18 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
     let state = ctx.index.write(batch).unwrap();
     ctx.follower.publish_head(state, vec![r3]).unwrap();
 
-    // Disabled server returns UNIMPLEMENTED for GetBlockRange requesting IRONWOOD_OPAQUE_PAYLOADS.
     let mut req = range(0, 3);
     req.pool_types =
         vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
-    let err = match disabled.range(req.clone(), false).await {
-        Ok(_) => panic!("expected UNIMPLEMENTED"),
-        Err(err) => err,
-    };
-    assert_eq!(err.code(), tonic::Code::Unimplemented);
-    assert_eq!(
-        disabled.encoded_range_frames(Request::new(req.clone()), false).await.unwrap_err().code(),
-        tonic::Code::Unimplemented
-    );
-    // GetBlockRangeNullifiers ignores IRONWOOD_OPAQUE_PAYLOADS even when disabled, and preserves
+    // GetBlockRangeNullifiers ignores IRONWOOD_OPAQUE_PAYLOADS and preserves
     // ironwood_bundle_variant = 1 with nullifiers and zero outputs.
     let nf_blocks: Vec<_> =
-        disabled.range(req.clone(), true).await.unwrap().map(Result::unwrap).collect().await;
+        enabled.range(req.clone(), true).await.unwrap().map(Result::unwrap).collect().await;
     assert_eq!(nf_blocks[1].vtx[0].ironwood_bundle_variant, 1);
     assert_eq!(nf_blocks[1].vtx[0].ironwood_join_splits[0].nullifiers.len(), 2);
     assert!(nf_blocks[1].vtx[0].ironwood_join_splits[0].outputs.is_empty());
 
-    // Unary GetBlock omits opaquePayload even when enabled, while reporting variant 1 consistently.
-    let unary_disabled =
-        disabled.block(proto::BlockId { height: 1, hash: Vec::new() }, false).await.unwrap();
-    assert!(tx_payloads(&unary_disabled.vtx[0]).iter().all(Vec::is_empty));
-    assert_eq!(unary_disabled.vtx[0].ironwood_bundle_variant, 1);
+    // Unary GetBlock omits opaquePayload while reporting variant 1 consistently.
     let unary = enabled.block(proto::BlockId { height: 1, hash: Vec::new() }, false).await.unwrap();
     assert!(tx_payloads(&unary.vtx[0]).iter().all(Vec::is_empty));
     assert_eq!(unary.vtx[0].ironwood_bundle_variant, 1);
@@ -1966,7 +1950,7 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
         ironwood: CompactIronwoodBundle::legacy(vec![action(0x55)]),
     };
     let mut payload_only_ctx = EphemeralService::empty().await;
-    let payload_only_svc = payload_only_ctx.service.clone().with_ironwood_payload_support(true);
+    let payload_only_svc = payload_only_ctx.service.clone();
     let b0_po = parsed(ztreamer_chain::test_utils::record(0, Vec::new()));
     let b1_po = parsed(ztreamer_chain::test_utils::record(1, vec![iw_tx(1, 0x11, 0x22)]));
     let b2_po = parsed(ztreamer_chain::test_utils::record(2, vec![v0_tx]));
@@ -2011,7 +1995,7 @@ async fn replicated_sealed_range_serves_joinsplit_payloads_identically_to_source
 
     // Source seals a full 1,000-block range carrying a direct JoinSplit payment at height 7.
     let source = EphemeralService::empty().await;
-    let source_svc = source.service.clone().with_ironwood_payload_support(true);
+    let source_svc = source.service.clone();
     let tx = CompactTransaction {
         index: 1,
         txid: zakura_chain::transaction::Hash([0x77; 32]),
@@ -2066,14 +2050,14 @@ async fn replicated_sealed_range_serves_joinsplit_payloads_identically_to_source
         sampled_heights: Vec::new(),
     };
     let replica = EphemeralService::empty().await;
-    let replica_svc = replica.service.clone().with_ironwood_payload_support(true);
+    let replica_svc = replica.service.clone();
     let checked = CheckedRange::check(blob.into(), &meta.entry).unwrap();
     let replica_state = replica.index.install_checked_range(&checked, &meta).unwrap();
     replica.follower.publish_head(replica_state, Vec::new()).unwrap();
 
-    // Both source and replica advertise payload support and return byte-identical blocks.
-    assert!(source_svc.lightd_info().ironwood_join_split_payload_support);
-    assert!(replica_svc.lightd_info().ironwood_join_split_payload_support);
+    // Both source and replica advertise pqShieldedSupport and return byte-identical blocks.
+    assert!(source_svc.lightd_info().pq_shielded_support);
+    assert!(replica_svc.lightd_info().pq_shielded_support);
     for (pool_types, nullifiers) in [
         (
             vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
@@ -2193,7 +2177,7 @@ async fn payload_range_frames_yield_bounded_frames_instead_of_full_64_block_chun
     };
 
     let ctx = EphemeralService::empty().await;
-    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
+    let enabled = ctx.service.clone();
     let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 8 << 20).unwrap();
     // 16 blocks, each carrying 10 outputs * 1,690 B (~17 KB) = ~272 KB total.
     for h in 0..16u32 {

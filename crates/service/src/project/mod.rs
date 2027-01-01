@@ -96,12 +96,12 @@ impl PoolSelection {
         pool_types: &[i32],
         nullifiers: bool,
         pq_compact_support: bool,
-        ironwood_payload_support: bool,
+        pq_shielded_support: bool,
     ) -> Result<Self, Status> {
         if nullifiers {
             Self::from_nullifiers_request(pool_types)
         } else {
-            Self::from_mempool_request(pool_types, pq_compact_support, ironwood_payload_support)
+            Self::from_mempool_request(pool_types, pq_compact_support, pq_shielded_support)
         }
     }
 
@@ -109,7 +109,7 @@ impl PoolSelection {
     pub(crate) fn from_mempool_request(
         pool_types: &[i32],
         pq_compact_support: bool,
-        ironwood_payload_support: bool,
+        pq_shielded_support: bool,
     ) -> Result<Self, Status> {
         if pool_types.is_empty() {
             return Ok(Self::ALL_SHIELDED);
@@ -136,9 +136,9 @@ impl PoolSelection {
                 "PoolType.PQ_TRANSPARENT is not supported by this server (pqCompactSupport is false)",
             ));
         }
-        if selection.ironwood_opaque_payloads && !ironwood_payload_support {
+        if selection.ironwood_opaque_payloads && !pq_shielded_support {
             return Err(Status::unimplemented(
-                "PoolType.IRONWOOD_OPAQUE_PAYLOADS is not supported by this server (ironwoodJoinSplitPayloadSupport is false)",
+                "PoolType.IRONWOOD_OPAQUE_PAYLOADS is not supported by this server (pqShieldedSupport is false)",
             ));
         }
         Ok(selection)

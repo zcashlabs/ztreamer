@@ -123,7 +123,7 @@ impl CompactService {
             &request.get_ref().pool_types,
             nullifiers,
             self.pq_compact_support,
-            self.ironwood_payload_support_enabled(),
+            self.pq_shielded_support(),
         )?;
         let (start, end) = range_heights(request.get_ref())?;
         if self.range_needs_full_blocks(pools, start, end) {
@@ -155,7 +155,7 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
-            self.ironwood_payload_support_enabled(),
+            self.pq_shielded_support(),
         )?;
         let (start, end) = range_heights(&request)?;
         if self.range_needs_full_blocks(pools, start, end) {
@@ -199,7 +199,7 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
-            self.ironwood_payload_support_enabled(),
+            self.pq_shielded_support(),
         )?;
         let (start, end) = range_heights(&request)?;
         if !self.range_needs_full_blocks(pools, start, end) {

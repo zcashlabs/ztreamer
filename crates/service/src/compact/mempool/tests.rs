@@ -772,18 +772,8 @@ async fn mempool_tx_gates_and_serves_variant_1_ironwood_opaque_payloads() {
     let state = index.state().unwrap();
     let (snapshots, receiver) = watch::channel(ServingSnapshot::from(state));
     snapshots.send_modify(|snapshot| snapshot.tip_fresh = true);
-    let disabled = CompactService::with_backend(index, receiver, "main", backend);
-    let enabled = disabled.clone().with_ironwood_payload_support(true);
-
-    let unimpl = disabled
-        .mempool_tx(proto::GetMempoolTxRequest {
-            pool_types: vec![proto::PoolType::IronwoodOpaquePayloads as i32],
-            ..Default::default()
-        })
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(unimpl.code(), tonic::Code::Unimplemented);
+    let enabled = CompactService::with_backend(index, receiver, "main", backend);
+    assert!(enabled.lightd_info().pq_shielded_support);
 
     let payloads = |tx: &proto::CompactTx| {
         tx.ironwood_join_splits

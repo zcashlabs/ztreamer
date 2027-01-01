@@ -158,13 +158,13 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     }
 
     // Invalid pool types take precedence over UNIMPLEMENTED for IRONWOOD_OPAQUE_PAYLOADS.
-    for ironwood_join_split_payload_support in [false, true] {
+    for pq_shielded_support in [false, true] {
         for invalid in [0, 99] {
             assert_eq!(
                 PoolSelection::from_mempool_request(
                     &[proto::PoolType::IronwoodOpaquePayloads as i32, invalid],
                     false,
-                    ironwood_join_split_payload_support,
+                    pq_shielded_support,
                 )
                 .unwrap_err()
                 .code(),
@@ -175,7 +175,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
                     &[proto::PoolType::IronwoodOpaquePayloads as i32, invalid],
                     false,
                     false,
-                    ironwood_join_split_payload_support,
+                    pq_shielded_support,
                 )
                 .unwrap_err()
                 .code(),
