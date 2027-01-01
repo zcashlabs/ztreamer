@@ -12,9 +12,7 @@ use incrementalmerkletree::{Hashable, frontier::Frontier};
 use zakura_chain::{ironwood, orchard, sapling, subtree::NoteCommitmentSubtreeIndex};
 use zcash_primitives::merkle_tree::HashSer;
 use ztreamer_chain::codec::TreeSizes;
-use ztreamer_index::index::{
-    CheckedRange, StartFrontiers, TreeError, TreeRows, TreeRun, range_meta::Attested,
-};
+use ztreamer_index::index::{StartFrontiers, TreeError, TreeRows, TreeRun, range_meta::Attested};
 use ztreamer_remote::frontier::{FromRpc, RpcDecodeError, read_frontier};
 use ztreamer_snapshot::{
     manifest_entry::Frontiers,
@@ -23,7 +21,8 @@ use ztreamer_snapshot::{
 
 use crate::{
     attest::{Attestor, EpochError},
-    range::{Check, RangeBlob, RangeLink, Reject},
+    fetch::FetchedBlob,
+    range::{Check, ImportedRange, RangeLink, RangeVerifyError, Reject, check_fetched_with},
 };
 use ztreamer_snapshot::epoch::Epoch;
 
@@ -51,7 +50,8 @@ impl EpochProof {
     ///
     /// `blobs` holds one blob per entry, in order; another count is [`Reject::BlobCount`].
     /// `start` holds the frontiers after [`Epoch::previous`], as the previous epoch attested
-    /// them. For each range, the method runs [`RangeBlob::check`], appends the commitments of
+    /// them. For each range, the method runs [`RangeBlob::check`](crate::range::RangeBlob::check),
+    /// appends the commitments of
     /// each block (Sapling `cmu`s, Orchard and Ironwood `cmx`s), and then compares the trees
     /// with the entry: the frontiers byte for byte, and the completed subtrees with
     /// `subtree_roots`.
@@ -61,24 +61,31 @@ impl EpochProof {
     /// for each pool, also for an empty tree. [`EpochProof::matches_roots`] compares these roots
     /// with the node roots.
     pub fn rebuild(epoch: &Epoch<'_>, blobs: &[Bytes], start: &Frontiers) -> Result<Self, Reject> {
-        Self::rebuild_ranges(epoch, blobs, start).map(|(proof, ..)| proof)
+        let fetched: Vec<_> = blobs.iter().cloned().map(FetchedBlob::Memory).collect();
+        match Self::rebuild_ranges(epoch, fetched, start) {
+            Ok((proof, ..)) => Ok(proof),
+            Err(RangeVerifyError::Reject(reject)) => Err(reject),
+            Err(RangeVerifyError::Io(_)) => unreachable!("in-memory blobs perform no file I/O"),
+        }
     }
 
-    /// [`EpochProof::rebuild`], the [`CheckedRange`] of each blob, in order, and the rows of the
-    /// trees of the epoch. The importer installs the ranges with
-    /// [`Index::install_checked_range`], so that the install does not check the blobs again, and
-    /// writes the rows with [`Index::write_tree_rows`], so that the trees of the index need no
-    /// hash of the epoch again.
+    /// [`EpochProof::rebuild`], the [`ImportedRange`] of each fetched blob (memory or staged
+    /// file), in order, and the rows of the trees of the epoch. The importer installs the ranges
+    /// with [`Index::install_checked_range`], so that the install does not check the blobs again,
+    /// and writes the rows with [`Index::write_tree_rows`], so that the trees of the index need
+    /// no hash of the epoch again.
     ///
     /// [`Index::install_checked_range`]: ztreamer_index::index::Index::install_checked_range
     /// [`Index::write_tree_rows`]: ztreamer_index::index::Index::write_tree_rows
     pub(crate) fn rebuild_ranges(
         epoch: &Epoch<'_>,
-        blobs: &[Bytes],
+        blobs: Vec<FetchedBlob>,
         start: &Frontiers,
-    ) -> Result<(Self, Vec<CheckedRange>, TreeRows), Reject> {
+    ) -> Result<(Self, Vec<ImportedRange>, TreeRows), RangeVerifyError> {
         if blobs.len() != epoch.entries().len() {
-            return Err(Reject::BlobCount { entries: epoch.entries().len(), blobs: blobs.len() });
+            return Err(
+                Reject::BlobCount { entries: epoch.entries().len(), blobs: blobs.len() }.into()
+            );
         }
         let previous = epoch.previous();
         let mut link = previous.map_or(RangeLink::GENESIS, RangeLink::from);
@@ -87,11 +94,11 @@ impl EpochProof {
         let mut run = start_frontiers(start)
             .ok()
             .and_then(|frontiers| TreeRun::from_frontiers(base, link.end_tree_sizes, frontiers))
-            .ok_or(Check::StartFrontier.at(start_height))?;
+            .ok_or_else(|| Check::StartFrontier.at(start_height))?;
 
         let mut ranges = Vec::with_capacity(blobs.len());
         for (entry, blob) in epoch.entries().iter().zip(blobs) {
-            let (end, range) = RangeBlob::new(blob, entry).check_with(&link, |record| {
+            let (end, range) = check_fetched_with(blob, entry, &link, |record| {
                 run.push(record).map_err(|_| Check::TreeSizes.at(record.height))
             })?;
             link = end;
@@ -106,17 +113,17 @@ impl EpochProof {
         let mut end_frontiers = start;
         for entry in epoch.entries() {
             let height = entry.end_height;
-            let rebuilt = rows.frontiers(height).ok_or(Check::Frontier.at(height))?;
+            let rebuilt = rows.frontiers(height).ok_or_else(|| Check::Frontier.at(height))?;
             if !entry.frontiers.follows(end_frontiers)
                 || !rebuilt_matches(&entry.frontiers, &rebuilt, entry.end_tree_sizes)
             {
-                return Err(Check::Frontier.at(height));
+                return Err(Check::Frontier.at(height).into());
             }
             let completed = rows.subtree_roots(entry.start_height..=height);
             if completed.len() != entry.subtree_roots.len()
                 || completed.iter().any(|root| !entry.subtree_roots.contains(root))
             {
-                return Err(Check::SubtreeRoots.at(height));
+                return Err(Check::SubtreeRoots.at(height).into());
             }
             end_frontiers = &entry.frontiers;
         }

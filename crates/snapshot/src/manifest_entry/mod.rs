@@ -87,6 +87,19 @@ impl ManifestEntry {
         self.check_blob_with(blob, BlobDigest::hash_parallel)
     }
 
+    /// Checks that a precomputed length and [`BlobDigest`] match this entry. It checks the length
+    /// first, as [`Self::check_blob`] does.
+    pub fn check_blob_digest(
+        &self,
+        actual_len: u64,
+        actual_digest: BlobDigest,
+    ) -> Result<(), BlobMismatch> {
+        if actual_len != self.blob_len {
+            return Err(BlobMismatch::Len { expected: self.blob_len, actual: actual_len });
+        }
+        (actual_digest == self.blob_digest).then_some(()).ok_or(BlobMismatch::Digest)
+    }
+
     /// Checks `blob` length first, then compares `hash(blob)` against `self.blob_digest`.
     fn check_blob_with(
         &self,
@@ -224,6 +237,11 @@ impl Frontiers {
 pub struct BlobDigest(#[serde(with = "crate::json::hex_bytes")] pub [u8; 32]);
 
 impl BlobDigest {
+    /// Creates an incremental BLAKE3 hasher that produces a [`BlobDigest`].
+    pub fn hasher() -> BlobHasher {
+        BlobHasher::new()
+    }
+
     /// Calculates the BLAKE3 digest of `blob` synchronously on the calling thread.
     ///
     /// This method never dispatches to a thread pool and is safe to call from concurrent worker
@@ -252,6 +270,27 @@ impl BlobDigest {
         let mut hasher = blake3::Hasher::new();
         hasher.update_rayon(blob);
         Self(*hasher.finalize().as_bytes())
+    }
+}
+
+/// Incremental BLAKE3 hasher for a range blob.
+#[derive(Clone, Debug, Default)]
+pub struct BlobHasher(blake3::Hasher);
+
+impl BlobHasher {
+    /// Creates an empty hasher.
+    pub fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    /// Feeds `bytes` into the digest.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Finishes hashing and returns the [`BlobDigest`].
+    pub fn finalize(&self) -> BlobDigest {
+        BlobDigest(*self.0.finalize().as_bytes())
     }
 }
 
@@ -398,5 +437,39 @@ mod tests {
         blob[mid] ^= 0x01;
         assert_eq!(entry.check_blob(&blob), Err(BlobMismatch::Digest));
         assert_eq!(entry.check_blob_parallel(&blob), Err(BlobMismatch::Digest));
+    }
+
+    #[test]
+    fn incremental_hasher_matches_one_shot_digest_and_check_blob_digest() {
+        let blob: Vec<u8> =
+            (0..100_000_usize).map(|i| (i.wrapping_mul(17) ^ (i >> 5)) as u8).collect();
+        let mut hasher = BlobDigest::hasher();
+        for chunk in blob.chunks(1_021) {
+            hasher.update(chunk);
+        }
+        let digest = hasher.finalize();
+        assert_eq!(digest, BlobDigest::hash(&blob));
+
+        let entry = ManifestEntry {
+            blob_digest: digest,
+            blob_len: blob.len() as u64,
+            range_version: 1,
+            start_height: 0,
+            end_height: 999,
+            end_hash: hash(999),
+            end_tree_sizes: TreeSizes::default(),
+            frontiers: Frontiers::default(),
+            subtree_roots: Vec::new(),
+            epoch_end: false,
+        };
+        assert_eq!(entry.check_blob_digest(blob.len() as u64, digest), Ok(()));
+        assert_eq!(
+            entry.check_blob_digest(blob.len() as u64 - 1, digest),
+            Err(BlobMismatch::Len { expected: blob.len() as u64, actual: blob.len() as u64 - 1 })
+        );
+        assert_eq!(
+            entry.check_blob_digest(blob.len() as u64, BlobDigest::hash(b"wrong")),
+            Err(BlobMismatch::Digest)
+        );
     }
 }

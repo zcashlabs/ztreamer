@@ -9,17 +9,18 @@
 
 use async_trait::async_trait;
 use rand::{SeedableRng, rngs::StdRng, seq::index};
-use ztreamer_blocking::BlockingTask;
+use ztreamer_blocking::{BlockingTask, BlockingTaskCancelled};
 use ztreamer_chain::{
-    codec::{RANGE_SIZE, RangeDecoder},
+    codec::{CompactBlockRecord, RANGE_SIZE, RangeDecoder},
     parser::parse_block,
     types::RawIndexBlock,
 };
+use ztreamer_index::index::IndexError;
 use ztreamer_remote::ZakuraClient;
 
 use crate::{
     attest::{EpochError, NodeError},
-    range::{Check, Reject},
+    range::{Check, ImportedRange, Reject},
 };
 use ztreamer_snapshot::epoch::Epoch;
 
@@ -117,35 +118,100 @@ impl SamplePlan {
                     .to_vec();
                 let record =
                     decoder.record(offset as usize).map_err(|_| Check::Decode.at(height))?;
-                let node = |source| EpochError::Node { height, source };
-                let block = sampler.full_block(height).await.map_err(node)?;
-                let same = BlockingTask::spawn(move || -> Result<bool, NodeError> {
-                    // `EpochProof::rebuild` checked that each record adds its own commitments. Thus
-                    // the tree sizes before the block are the end sizes minus the additions.
-                    let Some(before) = record.end_tree_sizes.checked_sub(record.additions()) else {
-                        return Ok(false);
-                    };
-                    let Some(expected) = parse_block(&block)?.into_record(before) else {
-                        return Ok(false);
-                    };
-                    let mut expected_bytes = Vec::new();
-                    expected.encode_for_range_version(range_version, &mut expected_bytes)?;
-                    // Compare against the exact stored record bytes (not a re-encoded decoded
-                    // view) so both canonical protobuf framing and the full contiguous Ironwood
-                    // opaque payload tail are authenticated against the trusted node.
-                    Ok(raw_record == expected_bytes)
-                })
-                .join_flattened()
-                .await
-                .map_err(node)?;
-                if !same {
-                    return Err(Check::SampledBlock.at(height).into());
-                }
+                verify_sampled_block(height, range_version, raw_record, record, sampler).await?;
                 sampled.push(height);
             }
         }
         Ok(sampled)
     }
+
+    /// Streaming equivalent of [`SamplePlan::sample`] over verified [`ImportedRange`]s, reading
+    /// only the sampled record bytes on the blocking pool without loading file-backed ranges into
+    /// memory.
+    pub(crate) async fn sample_checked(
+        self,
+        epoch: &Epoch<'_>,
+        ranges: &[ImportedRange],
+        sampler: &dyn Sampler,
+    ) -> Result<Vec<u32>, SampleCheckedError> {
+        if ranges.len() != epoch.entries().len() {
+            let (entries, blobs) = (epoch.entries().len(), ranges.len());
+            return Err(SampleCheckedError::Epoch(Reject::BlobCount { entries, blobs }.into()));
+        }
+        let mut sampled = Vec::new();
+        for (entry, range) in epoch.entries().iter().zip(ranges) {
+            let start = entry.start_height;
+            let range_version = range.checked().range_version();
+            for offset in self.offsets(start) {
+                let height = start.saturating_add(offset);
+                let checked = range.checked_arc();
+                let raw_record = BlockingTask::spawn(move || checked.record_bytes(offset as usize))
+                    .join()
+                    .await
+                    .map_err(SampleCheckedError::Cancelled)?
+                    .map_err(|error| match error {
+                        IndexError::Codec(_) => {
+                            SampleCheckedError::Epoch(Check::Decode.at(height).into())
+                        }
+                        other => SampleCheckedError::Index(other),
+                    })?;
+                let record = CompactBlockRecord::decode(&raw_record)
+                    .map_err(|_| SampleCheckedError::Epoch(Check::Decode.at(height).into()))?;
+                verify_sampled_block(height, range_version, raw_record, record, sampler)
+                    .await
+                    .map_err(SampleCheckedError::Epoch)?;
+                sampled.push(height);
+            }
+        }
+        Ok(sampled)
+    }
+}
+
+/// Why [`SamplePlan::sample_checked`] failed.
+#[derive(Debug)]
+pub(crate) enum SampleCheckedError {
+    /// A sampled block failed verification or a node call failed.
+    Epoch(EpochError),
+    /// Reading a staged range file failed locally.
+    Index(IndexError),
+    /// The blocking thread pool stopped before reading a staged record.
+    Cancelled(BlockingTaskCancelled),
+}
+
+/// Fetches the full block at `height` from `sampler`, parses it, and compares its canonical
+/// storage bytes for `range_version` against `raw_record`.
+async fn verify_sampled_block(
+    height: u32,
+    range_version: u8,
+    raw_record: Vec<u8>,
+    record: CompactBlockRecord,
+    sampler: &dyn Sampler,
+) -> Result<(), EpochError> {
+    let node = |source| EpochError::Node { height, source };
+    let block = sampler.full_block(height).await.map_err(node)?;
+    let same = BlockingTask::spawn(move || -> Result<bool, NodeError> {
+        // `EpochProof::rebuild` checked that each record adds its own commitments. Thus the tree
+        // sizes before the block are the end sizes minus the additions.
+        let Some(before) = record.end_tree_sizes.checked_sub(record.additions()) else {
+            return Ok(false);
+        };
+        let Some(expected) = parse_block(&block)?.into_record(before) else {
+            return Ok(false);
+        };
+        let mut expected_bytes = Vec::new();
+        expected.encode_for_range_version(range_version, &mut expected_bytes)?;
+        // Compare against the exact stored record bytes (not a re-encoded decoded view) so both
+        // canonical protobuf framing and the full contiguous Ironwood opaque payload tail are
+        // authenticated against the trusted node.
+        Ok(raw_record == expected_bytes)
+    })
+    .join_flattened()
+    .await
+    .map_err(node)?;
+    if !same {
+        return Err(Check::SampledBlock.at(height).into());
+    }
+    Ok(())
 }
 
 /// A [`Sampler`] that asks a zakura node over JSON-RPC.

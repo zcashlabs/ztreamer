@@ -10,7 +10,7 @@ use heed::{Env, RwTxn};
 
 use super::batch::{EncodedBatch, EncodedBlock};
 use super::{
-    BlockId, IndexError, IndexState, RANGE_SIZE,
+    BlockId, CheckedRange, IndexError, IndexState, RANGE_SIZE,
     range_meta::{RangeMeta, VerifyState},
     tables::{RangeChain, Tables, range_start},
     tree_tables::pool_size,
@@ -209,11 +209,37 @@ impl<'env> IndexWriter<'env> {
     /// Checks that `meta` describes the range `chain` at `start`, then writes the range, its
     /// hash entries and `meta`, and moves the tip to the range end.
     pub(crate) fn install(
-        mut self,
+        self,
         start: u32,
         blob: &[u8],
         chain: &RangeChain,
         meta: &RangeMeta,
+    ) -> Result<IndexState, IndexError> {
+        self.install_with(start, chain, meta, |txn, tables| {
+            tables.sealed_ranges.put(txn, start, blob)
+        })
+    }
+
+    /// Checks that `meta` describes `range` at `start`, then writes `range` (streaming directly
+    /// from disk when file-backed), its hash entries and `meta`, and moves the tip to the range
+    /// end.
+    pub(crate) fn install_checked(
+        self,
+        start: u32,
+        range: &CheckedRange,
+        meta: &RangeMeta,
+    ) -> Result<IndexState, IndexError> {
+        self.install_with(start, range.chain(), meta, |txn, tables| {
+            range.write_to_table(txn, tables.sealed_ranges, start)
+        })
+    }
+
+    fn install_with(
+        mut self,
+        start: u32,
+        chain: &RangeChain,
+        meta: &RangeMeta,
+        write_blob: impl FnOnce(&mut RwTxn<'_>, Tables) -> Result<(), IndexError>,
     ) -> Result<IndexState, IndexError> {
         let last = &chain.last;
         let entry = &meta.entry;
@@ -229,7 +255,8 @@ impl<'env> IndexWriter<'env> {
         }
 
         self.put_new_hashes(&chain.ids)?;
-        self.put_sealed_range(start, blob, meta)?;
+        write_blob(&mut self.txn, self.tables)?;
+        self.put_sealed_range_meta(start, meta)?;
         self.set_tip(BlockId::new(last.height, last.hash), last.end_tree_sizes);
         self.commit()
     }
@@ -351,17 +378,9 @@ impl<'env> IndexWriter<'env> {
         Ok(())
     }
 
-    /// Writes a packed range from a snapshot and its metadata. Moves `sealed_through` to the
-    /// range end. A [`VerifyState::Verified`] range advances `verified_through` if the range
-    /// starts at [`IndexState::next_verify_start`]. The caller must check that `start` is
-    /// [`IndexState::next_range_start`].
-    pub(crate) fn put_sealed_range(
-        &mut self,
-        start: u32,
-        packed: &[u8],
-        meta: &RangeMeta,
-    ) -> Result<(), IndexError> {
-        self.tables.sealed_ranges.put(&mut self.txn, start, packed)?;
+    /// Writes the metadata of an installed range and advances `sealed_through` (and
+    /// `verified_through` when appropriate).
+    fn put_sealed_range_meta(&mut self, start: u32, meta: &RangeMeta) -> Result<(), IndexError> {
         self.tables.range_meta.put(&mut self.txn, start, meta)?;
         self.state.sealed_through = Some(meta.entry.end_height);
         if meta.state == VerifyState::Verified && self.state.next_verify_start()? == start {

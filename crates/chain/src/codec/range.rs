@@ -41,11 +41,17 @@ const fn expected_block_version(range_version: u8) -> u8 {
 /// height, the previous hash of the first block, and the hash of the last block.
 pub const RANGE_ENVELOPE_BYTES: usize = 1 + 2 * size_of::<u32>() + 2 * size_of::<block::Hash>();
 
+/// Total byte length of a range envelope plus its `RANGE_SIZE + 1` offset table.
+pub const RANGE_HEADER_BYTES: usize =
+    RANGE_ENVELOPE_BYTES + (RANGE_SIZE as usize + 1) * size_of::<u32>();
+
+/// Maximum byte length of one length-prefixed record slot inside a packed range body.
+pub const MAX_RANGE_RECORD_SLOT_BYTES: usize = size_of::<u32>() + MAX_INGEST_BLOCK_BYTES;
+
 /// Maximum valid byte length of one packed range blob: fixed envelope + offset table +
 /// `RANGE_SIZE` length-prefixed records at [`MAX_INGEST_BLOCK_BYTES`] each.
-pub const MAX_RANGE_BLOB_BYTES: u64 = RANGE_ENVELOPE_BYTES as u64
-    + (RANGE_SIZE as u64 + 1) * size_of::<u32>() as u64
-    + RANGE_SIZE as u64 * (size_of::<u32>() as u64 + MAX_INGEST_BLOCK_BYTES as u64);
+pub const MAX_RANGE_BLOB_BYTES: u64 =
+    RANGE_HEADER_BYTES as u64 + RANGE_SIZE as u64 * MAX_RANGE_RECORD_SLOT_BYTES as u64;
 
 /// A record that [`write_range`] can put into a range.
 trait RangeRecord {
@@ -347,6 +353,132 @@ impl fmt::Debug for RangeDecoder<'_> {
             .field("first_previous_hash", &self.first_previous_hash)
             .field("terminal_hash", &self.terminal_hash)
             .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Validated envelope and offset table of a packed range blob, without holding the record body
+/// in memory.
+///
+/// Allows streaming verification and random-access single-record reads from file-backed range
+/// blobs with O(1) memory overhead ([`RANGE_HEADER_BYTES`] bytes).
+pub struct RangeHeader {
+    version: u8,
+    start: u32,
+    first_previous_hash: block::Hash,
+    terminal_hash: block::Hash,
+    offsets: Vec<u32>,
+}
+
+impl RangeHeader {
+    /// Parses and validates the envelope and full offset table from the leading bytes of a range
+    /// blob whose total byte length is `total_len`.
+    pub fn parse(header: &[u8], total_len: u64) -> Result<Self, CodecError> {
+        if total_len > MAX_RANGE_BLOB_BYTES {
+            return Err(CodecError::Length);
+        }
+        let mut reader = Reader::new(header);
+        let version = reader.u8()?;
+        if !is_supported_range_version(version) {
+            return Err(CodecError::Version { kind: "range", version });
+        }
+        let start = reader.u32()?;
+        let end = reader.u32()?;
+        let first_previous_hash = block::Hash(reader.array()?);
+        let terminal_hash = block::Hash(reader.array()?);
+        if !start.is_multiple_of(RANGE_SIZE) || start.checked_add(RANGE_SIZE - 1) != Some(end) {
+            return Err(CodecError::InvalidRange);
+        }
+
+        let raw_offsets = reader.take((RANGE_SIZE as usize + 1) * size_of::<u32>())?;
+        let offsets: Vec<u32> = raw_offsets
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_be_bytes(*chunk))
+            .collect();
+        let body_len =
+            total_len.checked_sub(RANGE_HEADER_BYTES as u64).ok_or(CodecError::Length)?;
+        if offsets[0] != 0
+            || u64::from(offsets[RANGE_SIZE as usize]) != body_len
+            || !offsets.is_sorted()
+        {
+            return Err(CodecError::Length);
+        }
+        Ok(Self { version, start, first_previous_hash, terminal_hash, offsets })
+    }
+
+    /// The range blob format version (`1`/`2` legacy pre-JoinSplit or `3`/`4` self-contained).
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// The first height of the range.
+    pub const fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// Returns `(file_offset, slot_len)` for record `index` (`0..RANGE_SIZE`) within the range
+    /// blob, rejecting slots larger than [`MAX_RANGE_RECORD_SLOT_BYTES`].
+    pub fn record_span(&self, index: usize) -> Result<(u64, usize), CodecError> {
+        if index >= RANGE_SIZE as usize {
+            return Err(CodecError::RangeIndex);
+        }
+        let begin = u64::from(self.offsets[index]);
+        let end = u64::from(self.offsets[index + 1]);
+        let slot_len = usize::try_from(end.checked_sub(begin).ok_or(CodecError::Length)?)
+            .map_err(|_| CodecError::Length)?;
+        if slot_len > MAX_RANGE_RECORD_SLOT_BYTES {
+            return Err(CodecError::Length);
+        }
+        let file_offset =
+            (RANGE_HEADER_BYTES as u64).checked_add(begin).ok_or(CodecError::Length)?;
+        Ok((file_offset, slot_len))
+    }
+
+    /// Strips and validates the length prefix and expected block record version of one raw record
+    /// slot read at [`Self::record_span`].
+    pub fn slot_record_bytes<'a>(&self, slot: &'a [u8]) -> Result<&'a [u8], CodecError> {
+        let mut envelope = Reader::new(slot);
+        let record_len = envelope.count()?;
+        let bytes = envelope.take(record_len)?;
+        envelope.finish()?;
+        if block_format_version(bytes)? != expected_block_version(self.version) {
+            return Err(CodecError::InvalidRecord);
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes one raw record slot at `index` and validates its height and boundary envelope
+    /// hashes, returning both the raw stored record bytes and the decoded [`CompactBlockRecord`].
+    pub fn decode_slot<'a>(
+        &self,
+        index: usize,
+        slot: &'a [u8],
+    ) -> Result<(&'a [u8], CompactBlockRecord), CodecError> {
+        if index >= RANGE_SIZE as usize {
+            return Err(CodecError::RangeIndex);
+        }
+        let raw = self.slot_record_bytes(slot)?;
+        let record = CompactBlockRecord::decode(raw)?;
+        if self.start.checked_add(index as u32) != Some(record.height)
+            || (index == 0 && record.previous_hash != self.first_previous_hash)
+            || (index + 1 == RANGE_SIZE as usize && record.hash != self.terminal_hash)
+        {
+            return Err(CodecError::InvalidRange);
+        }
+        Ok((raw, record))
+    }
+}
+
+impl fmt::Debug for RangeHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RangeHeader")
+            .field("version", &self.version)
+            .field("start", &self.start)
+            .field("first_previous_hash", &self.first_previous_hash)
+            .field("terminal_hash", &self.terminal_hash)
+            .field("body_len", &self.offsets[RANGE_SIZE as usize])
             .finish_non_exhaustive()
     }
 }

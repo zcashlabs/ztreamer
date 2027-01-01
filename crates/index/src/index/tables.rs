@@ -4,7 +4,7 @@
 //! rules between the tables. [`IndexWriter`](super::writer::IndexWriter) does that. The docs of
 //! the `index` module give the full table layout, the rules, and an example.
 
-use std::{convert::Infallible, marker::PhantomData};
+use std::{convert::Infallible, io, marker::PhantomData};
 
 use heed::{
     Database, Env, RoIter, RoRange, RoTxn, RwTxn,
@@ -30,6 +30,25 @@ type HeightRange<'txn> = RoRange<'txn, U32<BigEndian>, Bytes>;
 /// Returns the first height of the range that holds `height`.
 pub(crate) const fn range_start(height: u32) -> u32 {
     height - height % RANGE_SIZE
+}
+
+/// Copies exactly `remaining` bytes from `reader` to `writer` using a bounded stack buffer.
+fn copy_exact(
+    reader: &mut impl io::Read,
+    writer: &mut impl io::Write,
+    mut remaining: usize,
+) -> io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        let read = reader.read(&mut buf[..chunk])?;
+        if read == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        writer.write_all(&buf[..read])?;
+        remaining -= read;
+    }
+    Ok(())
 }
 
 /// Handles to the nine databases of one LMDB environment.
@@ -168,6 +187,18 @@ impl<M> HeightTable<M> {
         bytes: &[u8],
     ) -> Result<(), IndexError> {
         Ok(self.0.put(txn, &height, bytes)?)
+    }
+
+    /// Streams exactly `len` bytes from `reader` directly into an LMDB reserved value slot
+    /// without buffering the entire value on the heap.
+    pub(crate) fn put_from_reader(
+        &self,
+        txn: &mut RwTxn<'_>,
+        height: u32,
+        len: usize,
+        reader: &mut impl io::Read,
+    ) -> Result<(), IndexError> {
+        Ok(self.0.put_reserved(txn, &height, len, |reserved| copy_exact(reader, reserved, len))?)
     }
 
     pub(crate) fn delete(&self, txn: &mut RwTxn<'_>, height: u32) -> Result<bool, IndexError> {

@@ -10,9 +10,10 @@ use ztreamer_protocol::{EncodedCompactBlock, compact_bytes, proto};
 use self::reader::put_u32;
 pub use self::{
     range::{
-        LEGACY_RANGE_FORMAT_VERSION, MAX_RANGE_BLOB_BYTES, RANGE_ENVELOPE_BYTES,
-        RANGE_FORMAT_VERSION, RANGE_SIZE, RangeDecoder, decode_range_record, encode_range,
-        encode_range_from_bytes, is_supported_range_version,
+        LEGACY_RANGE_FORMAT_VERSION, MAX_RANGE_BLOB_BYTES, MAX_RANGE_RECORD_SLOT_BYTES,
+        RANGE_ENVELOPE_BYTES, RANGE_FORMAT_VERSION, RANGE_HEADER_BYTES, RANGE_SIZE, RangeDecoder,
+        RangeHeader, decode_range_record, encode_range, encode_range_from_bytes,
+        is_supported_range_version,
     },
     reader::{Reader, put_bytes, put_count, take_bool},
 };

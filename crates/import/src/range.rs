@@ -26,13 +26,19 @@
 //! [`RANGE_SIZE`]: ztreamer_chain::codec::RANGE_SIZE
 //! [`Index::install_checked_range`]: ztreamer_index::index::Index::install_checked_range
 
-use std::fmt;
+use std::{
+    fmt,
+    io::{self, Read as _, Seek as _, SeekFrom},
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use zakura_chain::{block, parameters::GENESIS_PREVIOUS_BLOCK_HASH};
 use ztreamer_chain::codec::{CompactBlockRecord, TreeSizes};
-use ztreamer_index::index::{CheckedRange, RangeCheckError};
+use ztreamer_index::index::{CheckedRange, FileCheckError, RangeCheckError};
 use ztreamer_snapshot::manifest_entry::{BlobMismatch, ManifestEntry};
+
+use crate::{fetch::FetchedBlob, importer::budget::StagedFileGuard};
 
 /// The end of a checked range: what the next range must link to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,18 +218,7 @@ impl<'a> RangeBlob<'a> {
     /// step 1 (the digest), then step 2 (the version), then the error of the decode or of the
     /// checks in `visit`.
     fn reject(&self, error: RangeCheckError<Reject>) -> Reject {
-        let start = self.entry.start_height;
-        match error {
-            RangeCheckError::Blob(mismatch) => Reject::Refetch { start_height: start, mismatch },
-            _ if self.bytes.first() != Some(&self.entry.range_version) => {
-                Check::RangeVersion.at(start)
-            }
-            RangeCheckError::Envelope(_) => Check::Decode.at(start),
-            RangeCheckError::Record { height, .. } => Check::Decode.at(height),
-            // `visit` refuses each record that does not link before the decode checks the link.
-            RangeCheckError::Chain { height } => Check::HashChain.at(height),
-            RangeCheckError::Visit(reject) => reject,
-        }
+        reject_range_error(self.entry, self.bytes.first().copied(), error)
     }
 }
 
@@ -233,6 +228,121 @@ impl fmt::Debug for RangeBlob<'_> {
             .field("start_height", &self.entry.start_height)
             .field("len", &self.bytes.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// A verified range ready for attestation, sampling, and installation.
+///
+/// `checked` is declared before `_staged` so dropping closes any staged temporary file descriptor
+/// before the staging drop guard decrements active staged file counters.
+#[derive(Debug)]
+pub(crate) struct ImportedRange {
+    checked: Arc<CheckedRange>,
+    _staged: Option<StagedFileGuard>,
+}
+
+impl ImportedRange {
+    /// Borrows the verified [`CheckedRange`].
+    pub(crate) fn checked(&self) -> &CheckedRange {
+        &self.checked
+    }
+
+    /// Clones the shared handle to the verified [`CheckedRange`].
+    pub(crate) fn checked_arc(&self) -> Arc<CheckedRange> {
+        Arc::clone(&self.checked)
+    }
+}
+
+/// Why checking a [`FetchedBlob`] failed.
+#[derive(Debug)]
+pub(crate) enum RangeVerifyError {
+    /// The blob failed a cryptographic or structural check.
+    Reject(Reject),
+    /// Reading a staged temporary file failed locally.
+    Io(io::Error),
+}
+
+impl From<Reject> for RangeVerifyError {
+    fn from(reject: Reject) -> Self {
+        Self::Reject(reject)
+    }
+}
+
+/// Checks a [`FetchedBlob`] (either in-memory or file-backed) with the exact checks and error
+/// order of [`RangeBlob::check_with`], visiting each decoded record in height order.
+pub(crate) fn check_fetched_with(
+    blob: FetchedBlob,
+    entry: &ManifestEntry,
+    previous: &RangeLink,
+    mut visit: impl FnMut(&CompactBlockRecord) -> Result<(), Reject>,
+) -> Result<(RangeLink, ImportedRange), RangeVerifyError> {
+    match blob {
+        FetchedBlob::Memory(bytes) => {
+            let (link, checked) = RangeBlob::new(&bytes, entry).check_with(previous, visit)?;
+            Ok((link, ImportedRange { checked: Arc::new(checked), _staged: None }))
+        }
+        FetchedBlob::File(staged) => {
+            let (mut file, guard) = staged.into_parts();
+            file.seek(SeekFrom::Start(0)).map_err(RangeVerifyError::Io)?;
+            let mut first = [0u8; 1];
+            let first_byte =
+                (file.read(&mut first).map_err(RangeVerifyError::Io)? == 1).then_some(first[0]);
+            let start = entry.start_height;
+            let (mut link, mut height) = (*previous, start);
+            let checked = CheckedRange::check_file_with(file, entry, |record| {
+                if record.height != height {
+                    return Err(Check::StartHeight.at(record.height));
+                }
+                if record.previous_hash != link.end_hash {
+                    let check = if height == start { Check::StartLink } else { Check::HashChain };
+                    return Err(check.at(height));
+                }
+                if link.end_tree_sizes.checked_add(record.additions())
+                    != Some(record.end_tree_sizes)
+                {
+                    return Err(Check::TreeSizes.at(height));
+                }
+                visit(record)?;
+                link = RangeLink::from(record);
+                height = height.saturating_add(1);
+                Ok(())
+            })
+            .map_err(|error| match error {
+                FileCheckError::Io(io) => RangeVerifyError::Io(io),
+                FileCheckError::Check(check) => {
+                    RangeVerifyError::Reject(reject_range_error(entry, first_byte, check))
+                }
+            })?;
+            if first_byte != Some(entry.range_version) {
+                return Err(Check::RangeVersion.at(start).into());
+            }
+            if link.end_hash != entry.end_hash {
+                return Err(Check::EndHash.at(entry.end_height).into());
+            }
+            if link.end_tree_sizes != entry.end_tree_sizes {
+                return Err(Check::EndTreeSizes.at(entry.end_height).into());
+            }
+            Ok((link, ImportedRange { checked: Arc::new(checked), _staged: Some(guard) }))
+        }
+    }
+}
+
+/// Translates a [`RangeCheckError`] into [`Reject`] in the documented check order: digest,
+/// format version, envelope/record decode, chain link, or visitor rejection.
+fn reject_range_error(
+    entry: &ManifestEntry,
+    first_byte: Option<u8>,
+    error: RangeCheckError<Reject>,
+) -> Reject {
+    let start = entry.start_height;
+    match error {
+        RangeCheckError::Blob(mismatch) => Reject::Refetch { start_height: start, mismatch },
+        _ if first_byte != Some(entry.range_version) => Check::RangeVersion.at(start),
+        RangeCheckError::Envelope(_) => Check::Decode.at(start),
+        RangeCheckError::Record { height, .. } => Check::Decode.at(height),
+        // `visit` refuses each record that does not link before the decode checks the link.
+        RangeCheckError::Chain { height } => Check::HashChain.at(height),
+        RangeCheckError::Visit(reject) => reject,
     }
 }
 

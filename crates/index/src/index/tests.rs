@@ -540,6 +540,28 @@ fn installs_checked_ranges_as_install_sealed_range_does() {
     checked.latest().unwrap().verify_continuity().unwrap();
 }
 
+#[test]
+fn installs_file_backed_checked_ranges_byte_for_byte() {
+    use std::io::Write as _;
+
+    let (sealed_dir, staged_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (sealed, staged) = (open_index(sealed_dir.path()), open_index(staged_dir.path()));
+    for (start, state) in [(0, VerifyState::Verified), (1_000, VerifyState::Verified)] {
+        let expected = install(&sealed, start, state).unwrap();
+        let (blob, meta) = snapshot_range(start, state);
+        let mut file = tempfile::tempfile_in(staged.path()).unwrap();
+        file.write_all(&blob).unwrap();
+        let range = CheckedRange::check_file(file, &meta.entry).unwrap();
+
+        assert_eq!(staged.install_checked_range(&range, &meta).unwrap(), expected);
+        assert_eq!(
+            staged.latest().unwrap().sealed_range(start).unwrap(),
+            sealed.latest().unwrap().sealed_range(start).unwrap()
+        );
+    }
+    staged.latest().unwrap().verify_continuity().unwrap();
+}
+
 /// A [`CheckedRange`] proves only the checks that do not need the index. Thus the install
 /// must refuse what [`Index::install_sealed_range`] refuses for the index.
 #[test]

@@ -6,28 +6,39 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bytes::Bytes;
 use tokio::sync::Semaphore;
 use tracing::{Span, field::Empty};
 use ztreamer_blocking::BlockingTask;
 use ztreamer_index::index::{
-    CheckedRange, IndexError, IndexState, TreeError, TreeRows,
+    IndexError, IndexState, TreeError, TreeRows,
     range_meta::{RangeMeta, VerifyState},
 };
-use ztreamer_snapshot::manifest_entry::{Frontiers, ManifestEntry};
-
-use super::{ImportError, Importer, MAX_BLOB_BYTES_BEFORE_INSTALL};
-use crate::proof::EpochProof;
 use ztreamer_snapshot::{
     epoch::{Epoch, Epochs},
     manifest::Manifest,
+    manifest_entry::{Frontiers, ManifestEntry},
+};
+
+use super::{
+    ImportError, Importer,
+    budget::{EpochReservation, StagingDir},
+};
+use crate::{
+    fetch::{FetchedBlob, StageFetchError},
+    proof::EpochProof,
+    range::{ImportedRange, RangeVerifyError},
+    sample::SampleCheckedError,
 };
 
 /// A verified epoch: its checked ranges and their `range_meta` rows, in height order, and the
 /// rows of its note commitment trees.
+///
+/// `rows` is declared before `_reservation` so every range blob (in-memory or staged temporary
+/// file) is dropped before the epoch's memory or disk budget permit is released.
 pub(crate) struct VerifiedEpoch {
-    rows: Vec<(CheckedRange, RangeMeta)>,
+    rows: Vec<(ImportedRange, RangeMeta)>,
     trees: TreeRows,
+    _reservation: EpochReservation,
 }
 
 /// The import of the epochs of one manifest: the importer, the manifest, and the first epoch to
@@ -104,29 +115,47 @@ impl EpochImport {
         )
     }
 
-    /// The bytes of the blobs of the epoch at `at`, at most [`MAX_BLOB_BYTES_BEFORE_INSTALL`].
-    /// The epoch holds this part of the byte budget from its fetch to its install.
-    pub(crate) fn blob_bytes_in_budget(&self, at: usize) -> u32 {
-        let bytes: u64 = self
-            .manifest_epoch(at)
+    /// Total declared blob bytes of the epoch at `at`.
+    ///
+    /// [`Importer::check_identity`] guarantees this sum fits in `u64` and is at most
+    /// [`MAX_EPOCH_BLOB_BYTES`](super::MAX_EPOCH_BLOB_BYTES).
+    pub(crate) fn epoch_blob_bytes(&self, at: usize) -> u64 {
+        self.manifest_epoch(at)
             .entries()
             .iter()
             .map(|entry| entry.blob_len)
-            .fold(0u64, u64::saturating_add);
-        u32::try_from(bytes.min(MAX_BLOB_BYTES_BEFORE_INSTALL))
-            .expect("`MAX_BLOB_BYTES_BEFORE_INSTALL` fits in a `u32`")
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Fetches, verifies, attests and samples the epoch at `at`, and gives its
     /// [`VerifyState::Verified`] rows and its tree rows.
+    ///
+    /// Keeps `reservation` alive until the returned [`VerifiedEpoch`] drops after install (or
+    /// immediately after local buffers/files drop on error or cancellation).
     pub(crate) async fn fetch_and_verify(
         self: Arc<Self>,
         at: usize,
+        reservation: EpochReservation,
     ) -> Result<VerifiedEpoch, ImportError> {
-        let blobs = self.importer.fetcher.epoch_blobs(&self.manifest_epoch(at)).await?;
+        let blobs = self.fetch_blobs(at, reservation.staging()).await?;
         let (ranges, proof, trees) = self.verify_on_blocking_pool(at, blobs).await?;
         let rows = self.attest_and_sample(at, ranges, proof).await?;
-        Ok(VerifiedEpoch { rows, trees })
+        Ok(VerifiedEpoch { rows, trees, _reservation: reservation })
+    }
+
+    /// Fetches the blobs of the epoch at `at` into memory or into `staging`.
+    async fn fetch_blobs(
+        &self,
+        at: usize,
+        staging: Option<&StagingDir>,
+    ) -> Result<Vec<FetchedBlob>, ImportError> {
+        self.importer.fetcher.epoch_fetched_blobs(&self.manifest_epoch(at), staging).await.map_err(
+            |error| match error {
+                StageFetchError::Fetch(fetch) => ImportError::Fetch(fetch),
+                StageFetchError::Io(io) => ImportError::Index(IndexError::Io(io)),
+                StageFetchError::Cancelled(cancelled) => ImportError::Cancelled(cancelled),
+            },
+        )
     }
 
     /// Runs [`EpochProof::rebuild`] for the epoch at `at` on the blocking thread pool, with one of
@@ -134,8 +163,8 @@ impl EpochImport {
     async fn verify_on_blocking_pool(
         self: &Arc<Self>,
         at: usize,
-        blobs: Vec<Bytes>,
-    ) -> Result<(Vec<CheckedRange>, EpochProof, TreeRows), ImportError> {
+        blobs: Vec<FetchedBlob>,
+    ) -> Result<(Vec<ImportedRange>, EpochProof, TreeRows), ImportError> {
         let _permit =
             self.verify_permits.acquire().await.expect("the verify permits are never closed");
         let run = Arc::clone(self);
@@ -150,8 +179,8 @@ impl EpochImport {
     fn verify_blobs(
         &self,
         at: usize,
-        blobs: Vec<Bytes>,
-    ) -> Result<(Vec<CheckedRange>, EpochProof, TreeRows), ImportError> {
+        blobs: Vec<FetchedBlob>,
+    ) -> Result<(Vec<ImportedRange>, EpochProof, TreeRows), ImportError> {
         let epoch = self.manifest_epoch(at);
         // `EpochProof::rebuild` of the epoch before rebuilt the frontiers of the entry before. For
         // the first epoch, only the manifest gives them: the node attests them through the end
@@ -159,27 +188,36 @@ impl EpochImport {
         let empty = Frontiers::default();
         let start = epoch.previous().map_or(&empty, |previous| &previous.frontiers);
         let (proof, ranges, trees) =
-            EpochProof::rebuild_ranges(&epoch, &blobs, start).map_err(|reject| {
-                ImportError::Epoch { epoch: epoch.end_height(), source: reject.into() }
+            EpochProof::rebuild_ranges(&epoch, blobs, start).map_err(|error| match error {
+                RangeVerifyError::Reject(reject) => {
+                    ImportError::Epoch { epoch: epoch.end_height(), source: reject.into() }
+                }
+                RangeVerifyError::Io(io) => ImportError::Index(IndexError::Io(io)),
             })?;
         Ok((ranges, proof, trees))
     }
 
-    /// Runs [`EpochProof::attest`] and [`SamplePlan::sample`] for the epoch at `at` at the same time,
-    /// and makes the [`VerifyState::Verified`] rows.
+    /// Runs [`EpochProof::attest`] and [`SamplePlan::sample_checked`] for the epoch at `at` at
+    /// the same time, and makes the [`VerifyState::Verified`] rows.
     async fn attest_and_sample(
         &self,
         at: usize,
-        ranges: Vec<CheckedRange>,
+        ranges: Vec<ImportedRange>,
         proof: EpochProof,
-    ) -> Result<Vec<(CheckedRange, RangeMeta)>, ImportError> {
+    ) -> Result<Vec<(ImportedRange, RangeMeta)>, ImportError> {
         let epoch = self.manifest_epoch(at);
         let node = &self.importer.node;
         let attest = proof.attest(&epoch, &*node.attestor);
-        let sample = self.importer.config.verify_sample.sample(&epoch, &ranges, &*node.sampler);
+        let sample =
+            self.importer.config.verify_sample.sample_checked(&epoch, &ranges, &*node.sampler);
         let (attested, sampled) = tokio::join!(attest, sample);
         let in_epoch = |source| ImportError::from_epoch_error(epoch.end_height(), source);
-        let (attested, sampled) = (attested.map_err(in_epoch)?, sampled.map_err(in_epoch)?);
+        let attested = attested.map_err(in_epoch)?;
+        let sampled = sampled.map_err(|error| match error {
+            SampleCheckedError::Epoch(source) => in_epoch(source),
+            SampleCheckedError::Index(index) => ImportError::Index(index),
+            SampleCheckedError::Cancelled(cancelled) => ImportError::Cancelled(cancelled),
+        })?;
 
         let verified_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         // The manifest closes its last epoch at its last entry, also where the epoch rule does
@@ -228,12 +266,12 @@ impl EpochImport {
         &self,
         epoch: VerifiedEpoch,
     ) -> Result<IndexState, ImportError> {
-        let VerifiedEpoch { rows, trees } = epoch;
+        let VerifiedEpoch { rows, trees, _reservation } = epoch;
         let state = self
             .importer
             .blocking(move |index| {
                 let state = rows.iter().try_fold(None, |_, (range, meta)| {
-                    index.install_checked_range(range, meta).map(Some)
+                    index.install_checked_range(range.checked(), meta).map(Some)
                 })?;
                 match index.write_tree_rows(trees) {
                     Ok(_) | Err(IndexError::Tree(TreeError::Moved)) => Ok(state),
@@ -241,6 +279,7 @@ impl EpochImport {
                 }
             })
             .await?;
+        drop(_reservation);
         Ok(state.expect("an epoch is never empty"))
     }
 }

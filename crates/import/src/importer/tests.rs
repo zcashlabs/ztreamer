@@ -791,3 +791,291 @@ async fn failed_first_epoch_preserves_existing_mutable_suffix() {
     // Mutable suffix and index generation must remain untouched when the first epoch fails.
     assert_eq!(import.target.state().unwrap(), before);
 }
+
+/// Returns the sorted file names currently present in `dir`.
+fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A manifest declaring `MAX_RANGES` ranges at `MAX_RANGE_BLOB_BYTES` each (~40 GB/epoch) must be
+/// rejected in `check_identity` before any blob fetch or local index mutation.
+#[tokio::test]
+async fn refuses_oversized_multi_range_epoch_before_fetching_or_mutating_index() {
+    let import = Import::new(RANGES).await;
+    import.seal_target_through(9_999);
+    let before = import.target.state().unwrap();
+
+    // Case 1: 10 ranges at MAX_RANGE_BLOB_BYTES each (~40 GB in epoch 0).
+    let mut entries = import.snapshot.manifest.entries().to_vec();
+    for entry in &mut entries[..MAX_RANGES] {
+        entry.blob_len = MAX_RANGE_BLOB_BYTES;
+    }
+    let manifest = Manifest::new("Mainnet", Network::Mainnet.genesis_hash(), entries).unwrap();
+    let source = FlakyManifestSource {
+        manifest,
+        blobs: BTreeMap::new(),
+        failures_left: AtomicU32::new(0),
+        make_error: || unreachable!(),
+        attempts: Arc::new(AtomicU32::new(0)),
+        first_failure: Arc::new(Notify::new()),
+    };
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+    let error = importer.run(shutdown).await.unwrap_err();
+    let expected_bytes = MAX_RANGES as u64 * MAX_RANGE_BLOB_BYTES;
+    assert!(
+        matches!(
+            error,
+            ImportError::EpochTooLarge {
+                end_height: 9_999,
+                blob_bytes,
+                max,
+            } if blob_bytes == expected_bytes && max == MAX_EPOCH_BLOB_BYTES
+        ),
+        "{error:?}"
+    );
+    assert_eq!(import.target.state().unwrap(), before);
+
+    // Case 2: 2 ranges in one epoch summing to MAX_EPOCH_BLOB_BYTES + 1 (each <= MAX_RANGE_BLOB_BYTES).
+    let mut entries = import.snapshot.manifest.entries().to_vec();
+    entries[10].blob_len = MAX_RANGE_BLOB_BYTES;
+    entries[11].blob_len = MAX_EPOCH_BLOB_BYTES - MAX_RANGE_BLOB_BYTES + 1;
+    let expected_epoch1: u64 = entries[10..20].iter().map(|entry| entry.blob_len).sum();
+    let manifest = Manifest::new("Mainnet", Network::Mainnet.genesis_hash(), entries).unwrap();
+    let source = FlakyManifestSource {
+        manifest,
+        blobs: BTreeMap::new(),
+        failures_left: AtomicU32::new(0),
+        make_error: || unreachable!(),
+        attempts: Arc::new(AtomicU32::new(0)),
+        first_failure: Arc::new(Notify::new()),
+    };
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+    let error = importer.run(shutdown).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ImportError::EpochTooLarge {
+                end_height: 19_999,
+                blob_bytes,
+                max,
+            } if blob_bytes == expected_epoch1 && max == MAX_EPOCH_BLOB_BYTES
+        ),
+        "{error:?}"
+    );
+    assert_eq!(import.target.state().unwrap(), before);
+
+    // Case 3: A valid post-NU9 epoch above MAX_BLOB_BYTES_BEFORE_INSTALL (e.g. 2.5 GiB) passes
+    // `check_identity` without false rejection.
+    let mut entries = import.snapshot.manifest.entries().to_vec();
+    let per_range = (2_500 << 20) / MAX_RANGES as u64;
+    for entry in &mut entries[..MAX_RANGES] {
+        entry.blob_len = per_range;
+    }
+    let post_nu9_manifest =
+        Manifest::new("Mainnet", Network::Mainnet.genesis_hash(), entries).unwrap();
+    let importer = import.importer(import.fake_attestor(None), Network::Mainnet);
+    importer.check_identity(&post_nu9_manifest).unwrap();
+}
+
+/// Valid epochs whose declared size exceeds the resident memory budget spill cleanly to temporary
+/// files without deadlock, stay strictly within both memory and disk budgets, and leave zero
+/// active staged files or leftover files on disk after install.
+#[tokio::test]
+async fn epochs_above_memory_budget_stage_to_disk_within_bounds_and_clean_up() {
+    let import = Import::new(RANGES).await;
+    let epoch_sizes: Vec<u64> = import
+        .snapshot
+        .manifest
+        .epochs()
+        .map(|epoch| epoch.entries().iter().map(|entry| entry.blob_len).sum())
+        .collect();
+    assert_eq!(epoch_sizes.len(), 3);
+    assert!(epoch_sizes[0] > epoch_sizes[2]);
+
+    // Hybrid run: epoch 2 (5 ranges) fits in memory while epochs 0 and 1 (10 ranges each) exceed
+    // `memory_budget` and spill to unlinked temp files under a tight `staged_budget` that only
+    // permits one large epoch at a time.
+    let memory_budget = epoch_sizes[2];
+    let staged_budget = epoch_sizes[0].max(epoch_sizes[1]);
+    let (importer, stats) = import
+        .importer(import.fake_attestor(None), Network::Mainnet)
+        .with_test_budgets(memory_budget, staged_budget, staged_budget);
+    let (_stop, shutdown) = watch::channel(false);
+
+    let report = importer.run(shutdown).await.unwrap();
+
+    assert_eq!((report.epochs, report.ranges, report.stopped), (3, 25, false));
+    import.assert_target_has_source_blobs();
+
+    let snapshot = stats.snapshot();
+    assert!(snapshot.peak_memory_bytes <= memory_budget, "{snapshot:?}");
+    assert!(snapshot.peak_staged_bytes <= staged_budget, "{snapshot:?}");
+    assert_eq!(snapshot.staged_epochs, 2, "{snapshot:?}");
+    assert!(snapshot.peak_staged_files >= MAX_RANGES, "{snapshot:?}");
+    assert_eq!(snapshot.active_memory_bytes, 0, "{snapshot:?}");
+    assert_eq!(snapshot.active_staged_bytes, 0, "{snapshot:?}");
+    assert_eq!(snapshot.active_staged_files, 0, "{snapshot:?}");
+    assert_eq!(dir_entries(import.target.path()), vec!["data.mdb", "lock.mdb"]);
+}
+
+/// Staged temporary files and accounting permits are released on fetch error, verification error,
+/// and mid-import shutdown/cancellation.
+#[tokio::test]
+async fn staged_temp_files_clean_up_on_fetch_error_verify_error_and_shutdown() {
+    // 1. Fetch error (digest mismatch in epoch 1).
+    let import = Import::new(RANGES).await;
+    import.flip_byte_in_blob_file(&import.snapshot.manifest.entries()[15]);
+    let (importer, stats) = import
+        .importer(import.fake_attestor(None), Network::Mainnet)
+        .with_test_budgets(1_024, MAX_STAGED_BYTES_BEFORE_INSTALL, MAX_EPOCH_BLOB_BYTES);
+    let (_stop, shutdown) = watch::channel(false);
+    let error = importer.run(shutdown).await.unwrap_err();
+    assert!(
+        matches!(error, ImportError::Fetch(FetchError::Digest { start_height: 15_000, .. })),
+        "{error:?}"
+    );
+    wait_for_cleanup(&stats).await;
+    assert!(stats.snapshot().staged_epochs >= 2, "{:?}", stats.snapshot());
+    assert_eq!(dir_entries(import.target.path()), vec!["data.mdb", "lock.mdb"]);
+
+    // 2. Verification error (invalid tree size in epoch 1, valid digest).
+    let mut import = Import::new(RANGES).await;
+    let bad_blob = import.blob_with_wrong_tree_size(15_000);
+    import.snapshot.replace_blob(15_000, &bad_blob);
+    let (importer, stats) = import
+        .importer(import.fake_attestor(None), Network::Mainnet)
+        .with_test_budgets(1_024, MAX_STAGED_BYTES_BEFORE_INSTALL, MAX_EPOCH_BLOB_BYTES);
+    let (_stop, shutdown) = watch::channel(false);
+    let error = importer.run(shutdown).await.unwrap_err();
+    let expected = Reject::Rejected { check: Check::TreeSizes, height: 15_500 };
+    assert!(
+        matches!(error, ImportError::Epoch { epoch: 19_999, source: EpochError::Reject(reject) } if reject == expected),
+        "{error:?}"
+    );
+    wait_for_cleanup(&stats).await;
+    assert!(stats.snapshot().staged_epochs >= 2, "{:?}", stats.snapshot());
+    assert_eq!(dir_entries(import.target.path()), vec!["data.mdb", "lock.mdb"]);
+
+    // 3. Cancellation/shutdown while staged epochs are actively held in flight (epoch 1 blocked in
+    // attestation and epoch 2 buffered behind it).
+    let import = Import::new(RANGES).await;
+    let attestor = import.fake_attestor(Some((19_999, None)));
+    let (importer, stats) = import
+        .importer(Arc::clone(&attestor), Network::Mainnet)
+        .with_test_budgets(1_024, MAX_STAGED_BYTES_BEFORE_INSTALL, MAX_EPOCH_BLOB_BYTES);
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(importer.run(shutdown));
+    while import.target.state().unwrap().sealed_through() != Some(9_999)
+        || !attestor.answered_heights.lock().unwrap().contains(&24_999)
+        || stats.snapshot().active_staged_files < 15
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop.send(true).unwrap();
+    let report = task.await.unwrap().unwrap();
+    assert_eq!((report.epochs, report.ranges, report.stopped), (1, 10, true));
+    wait_for_cleanup(&stats).await;
+    assert_eq!(dir_entries(import.target.path()), vec!["data.mdb", "lock.mdb"]);
+}
+
+/// Waits briefly for any detached blocking verification task to finish unwinding and asserts that
+/// all memory and disk staging accounting counters return to zero.
+async fn wait_for_cleanup(stats: &BudgetStats) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = stats.snapshot();
+        if (snap.active_memory_bytes, snap.active_staged_bytes, snap.active_staged_files)
+            == (0, 0, 0)
+        {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "staged resources leaked: {snap:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A disk-staged blob transfer that fails mid-stream with a retryable error resumes from the
+/// already-written byte offset and installs byte-for-byte cleanly.
+#[tokio::test]
+async fn staged_transfer_resumes_mid_stream_and_installs_cleanly() {
+    struct CutOnceSource {
+        manifest: Manifest,
+        blobs: BTreeMap<u32, Bytes>,
+        cut_once: AtomicU32,
+    }
+
+    impl std::fmt::Debug for CutOnceSource {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CutOnceSource").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait]
+    impl RangeSource for CutOnceSource {
+        async fn manifest(&self) -> Result<Manifest, FetchError> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn fetch_blob(
+            &self,
+            entry: &ManifestEntry,
+            offset: u64,
+        ) -> Result<BlobStream, FetchError> {
+            let blob = self.blobs[&entry.start_height].clone();
+            if entry.start_height == 0
+                && offset == 0
+                && self.cut_once.swap(1, Ordering::Relaxed) == 0
+            {
+                let half = blob.len() / 2;
+                let chunks = [
+                    Ok(blob.slice(..half)),
+                    Err(FetchError::Grpc(Status::unavailable("cut mid-stream"))),
+                ];
+                return Ok(Box::pin(tokio_stream::iter(chunks)));
+            }
+            Ok(Box::pin(tokio_stream::once(Ok(blob.slice(offset as usize..)))))
+        }
+    }
+
+    let import = Import::new(10).await;
+    let blobs = import
+        .snapshot
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| {
+            let bytes = Bytes::from(sealed_range_blob(&import.source.index, entry.start_height));
+            (entry.start_height, bytes)
+        })
+        .collect();
+    let source = CutOnceSource {
+        manifest: import.snapshot.manifest.clone(),
+        blobs,
+        cut_once: AtomicU32::new(0),
+    };
+    let (importer, stats) = import
+        .importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet)
+        .with_test_budgets(1_024, MAX_STAGED_BYTES_BEFORE_INSTALL, MAX_EPOCH_BLOB_BYTES);
+    let (_stop, shutdown) = watch::channel(false);
+
+    let report = importer.run(shutdown).await.unwrap();
+
+    assert_eq!((report.epochs, report.ranges, report.stopped), (1, 10, false));
+    import.assert_target_has_source_blobs();
+    let snap = stats.snapshot();
+    assert_eq!(snap.staged_epochs, 1, "{snap:?}");
+    assert_eq!(
+        (snap.active_memory_bytes, snap.active_staged_bytes, snap.active_staged_files),
+        (0, 0, 0)
+    );
+    assert_eq!(dir_entries(import.target.path()), vec!["data.mdb", "lock.mdb"]);
+}
