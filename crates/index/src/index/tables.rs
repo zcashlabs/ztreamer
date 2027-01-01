@@ -441,21 +441,21 @@ impl HeightTable<Mutable> {
         heights.into_iter().try_for_each(|height| self.delete(txn, height).map(drop))
     }
 
-    /// Reads the rows of `heights` for a seal of the range at `start`. A row holds the same
-    /// record bytes that a range holds, so this copies the bytes and does not encode them
-    /// again. It decodes and checks each row once, with the same rules as
-    /// [`CompactBlockRecord::encode`], so that a damaged row does not go into a sealed range.
-    pub(crate) fn read_checked(
+    /// Borrows the rows of `heights` from LMDB for sealing the range at `start` without copying
+    /// their bytes into intermediate buffers. It decodes and checks each row once, with the same
+    /// rules as [`CompactBlockRecord::encode`], so that a damaged row does not go into a sealed
+    /// range.
+    pub(crate) fn read_checked_slices<'txn>(
         &self,
-        txn: &RoTxn<'_>,
+        txn: &'txn RoTxn<'_>,
         heights: std::ops::Range<u32>,
         start: u32,
-    ) -> Result<Vec<Vec<u8>>, IndexError> {
+    ) -> Result<Vec<&'txn [u8]>, IndexError> {
         heights
             .map(|height| {
                 let bytes = self.get(txn, height)?.ok_or(IndexError::IncompleteRange { start })?;
                 CompactBlockRecord::decode(bytes)?.check()?;
-                Ok(bytes.to_vec())
+                Ok(bytes)
             })
             .collect()
     }

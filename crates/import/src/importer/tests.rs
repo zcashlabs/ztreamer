@@ -746,3 +746,48 @@ async fn refuses_incompatible_range_version_and_oversized_blob_len_before_mutati
     );
     assert_eq!(import.target.state().unwrap(), before);
 }
+
+#[tokio::test]
+async fn failed_first_epoch_preserves_existing_mutable_suffix() {
+    let import = Import::new(RANGES).await;
+    // Populate sealed ranges through 9,999 + 10 mutable blocks above the sealed tip.
+    import.seal_target_through(9_999);
+    let before = import.target.state().unwrap();
+    assert_eq!(before.sealed_through(), Some(9_999));
+    assert_eq!(before.durable_tip().unwrap().height, 10_009);
+
+    // Source matches the sealed tip entry, then serves a corrupted blob for the next epoch
+    // starting at 10,000.
+    let mut blobs: BTreeMap<u32, Bytes> = import
+        .snapshot
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| {
+            let mut bytes = sealed_range_blob(&import.source.index, entry.start_height);
+            if entry.start_height == 10_000 {
+                bytes[0] ^= 0xff;
+            }
+            (entry.start_height, Bytes::from(bytes))
+        })
+        .collect();
+    assert!(blobs.contains_key(&10_000));
+    let source = FlakyManifestSource {
+        manifest: import.snapshot.manifest.clone(),
+        blobs: std::mem::take(&mut blobs),
+        failures_left: AtomicU32::new(0),
+        make_error: || unreachable!(),
+        attempts: Arc::new(AtomicU32::new(0)),
+        first_failure: Arc::new(Notify::new()),
+    };
+    let importer =
+        import.importer_with_source(Box::new(source), import.fake_attestor(None), Network::Mainnet);
+    let (_stop, shutdown) = watch::channel(false);
+    let error = importer.run(shutdown).await.unwrap_err();
+    assert!(
+        matches!(error, ImportError::Fetch(FetchError::Digest { start_height: 10_000, .. })),
+        "{error:?}"
+    );
+    // Mutable suffix and index generation must remain untouched when the first epoch fails.
+    assert_eq!(import.target.state().unwrap(), before);
+}

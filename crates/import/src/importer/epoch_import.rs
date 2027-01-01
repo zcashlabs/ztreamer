@@ -209,6 +209,15 @@ impl EpochImport {
         Ok(rows.collect())
     }
 
+    /// Deletes deferred mutable rows above the sealed tip right before installing the first
+    /// verified epoch.
+    pub(crate) async fn delete_mutable_suffix(
+        &self,
+        pending: super::PendingMutableDelete,
+    ) -> Result<IndexState, ImportError> {
+        self.importer.delete_mutable_suffix(pending).await
+    }
+
     /// Installs each checked range of an epoch with its row, then the tree rows of the epoch.
     /// The install does only the checks that need the index: [`EpochProof::rebuild`] checked the
     /// blobs. Returns the index state after the last range.
